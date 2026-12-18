@@ -291,6 +291,7 @@ pub const Suites = struct {
         if (std.c.getenv("TF_DSV41_TIME") != null) try s.fp8_mma.timing(io);
         t.failed += try s.fp8_tile.equality(seed);
         t.failed += try s.topk.invariance(seed);
+        t.failed += try s.topk.fastWide(seed);
         if (std.c.getenv("TF_DSV41_TIME") != null) try s.topk.timing(io);
         t.failed += try s.cand.invariance(seed);
         t.failed += try s.cand.equality(seed);

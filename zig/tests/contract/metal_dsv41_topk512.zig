@@ -63,6 +63,7 @@ pub const TopK = struct {
     rig: rig_.Rig,
     pipe: mtl.Pipeline,
     ctl: u8,
+    func: []const u8 = "tf_topk512",
     full: bool = false,
     shape: c.Shape = undefined,
     scores: []f32 = &.{},
@@ -74,9 +75,13 @@ pub const TopK = struct {
     msg: [200]u8 = undefined,
 
     pub fn init(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, ctl: u8) !TopK {
+        return initFn(a, device, queue, ctl, "tf_topk512");
+    }
+
+    pub fn initFn(a: std.mem.Allocator, device: mtl.Device, queue: mtl.Queue, ctl: u8, func: []const u8) !TopK {
         const text = try std.fmt.allocPrint(a, "#define TF_CTL {d}\n{s}", .{ ctl, sources.dsv41.topk512 });
         defer a.free(text);
-        return .{ .a = a, .rig = .{ .a = a, .device = device, .queue = queue }, .pipe = try rig_.pipeline(device, text, "tf_topk512"), .ctl = ctl };
+        return .{ .a = a, .rig = .{ .a = a, .device = device, .queue = queue }, .pipe = try rig_.pipeline(device, text, func), .ctl = ctl, .func = func };
     }
 
     pub fn deinit(t: *TopK) void {
@@ -212,8 +217,9 @@ pub const Suite = struct {
     queue: mtl.Queue,
     probes: std.ArrayList(*TopK) = .empty,
 
-    const list = [_]struct { ctl: u8, name: []const u8 }{
+    const list = [_]struct { ctl: u8, name: []const u8, func: []const u8 = "tf_topk512" }{
         .{ .ctl = 0, .name = base ++ "tf_topk512" },
+        .{ .ctl = 0, .name = base ++ "tf_topk512_fast", .func = "tf_topk512_fast" },
         .{ .ctl = 1, .name = base ++ "control: NaN ranked above +inf" },
         .{ .ctl = 2, .name = base ++ "control: ties go to the higher index" },
         .{ .ctl = 3, .name = base ++ "control: the last score dropped" },
@@ -227,7 +233,7 @@ pub const Suite = struct {
             if (only) |text| if (std.mem.indexOf(u8, entry.name, text) == null) continue;
             const p = try a.create(TopK);
             errdefer a.destroy(p);
-            p.* = try TopK.init(a, device, queue, entry.ctl);
+            p.* = try TopK.initFn(a, device, queue, entry.ctl, entry.func);
             errdefer p.deinit();
             try @import("contract").register(a, &s.probes, &kernels, p, p.kernel(entry.name));
         }
@@ -271,6 +277,36 @@ pub const Suite = struct {
         }
         const word = if (bad == 0) "PASS" else "FAIL";
         std.debug.print("{s} launch split {s}: 3 shapes at 1, 7 and rows/3 rows a launch ({d} launches) byte-equal to one launch, {d} differ\n", .{ word, base, launches, bad });
+        return bad;
+    }
+
+    /// tf_topk512_fast's wide path (more than 2048 candidates at the cut bin) run many times over many
+    /// threadgroups: every row must write all 512 slots. A missing barrier between the bin-count read and
+    /// the pass-1 clear once let late threads take the other branch and leave slots unwritten.
+    pub fn fastWide(s: *Suite, seed: u64) !usize {
+        const p = for (s.probes.items) |q| {
+            if (q.ctl == 0 and std.mem.eql(u8, q.func, "tf_topk512_fast")) break q;
+        } else return 0;
+        const runs = 48;
+        var bad: usize = 0;
+        var first: ?[]const u8 = null;
+        for ([_]c.Shape{ .{ .rows = 4096, .n = 512, .k = 4096 }, .{ .rows = 512, .n = 512, .k = 65536 } }) |shape| {
+            if (!try p.prepare(shape, .random, seed)) return error.Refused;
+            for (p.scores, 0..) |*x, i| { // ties and near-ties everywhere: the cut bin holds far more than 2048
+                if (i % shape.k < @as(usize, @intCast(p.vis[i / shape.k]))) x.* = @as(f32, @floatFromInt(i % 7)) * 0x1p-20 + 1.0;
+            }
+            @memcpy(p.rig.bytes(p.s, p.scores.len * 4), std.mem.sliceAsBytes(p.scores));
+            for (0..runs) |_| {
+                try p.run();
+                if (try p.check(.repeat)) |why| {
+                    bad += 1;
+                    if (first == null) first = try s.a.dupe(u8, why);
+                }
+            }
+        }
+        defer if (first) |f| s.a.free(f);
+        const word = if (bad == 0) "PASS" else "FAIL";
+        std.debug.print("{s} {s}tf_topk512_fast wide path: 2 shapes x {d} runs, {d} runs wrong{s}{s}\n", .{ word, base, runs, bad, if (first != null) ": " else "", first orelse "" });
         return bad;
     }
 
