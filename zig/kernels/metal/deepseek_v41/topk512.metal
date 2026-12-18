@@ -390,6 +390,9 @@ inline uint2 tf_topk512_pick(threadgroup atomic_uint* bins, uint k, threadgroup 
   const uint above0 = r0.y;
   const uint bin_cnt0 = atomic_load_explicit(bins + p0, memory_order_relaxed);
   const uint total_cand = above0 + bin_cnt0;
+  // Every thread must read bins[p0] before any thread clears the bins below (wide path, pass 1): a cleared
+  // count lets a late thread take the other branch, and the row's 512 slots are then only partly written.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   if (total_cand <= TF_CAND_CAP) {
     uint run = 0u, step = 0u;
