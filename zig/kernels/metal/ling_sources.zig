@@ -13,6 +13,7 @@ pub const kda_chunk_nax = @embedFile("ling/kda_chunk_nax.metal");
 pub const csa_indexer = @embedFile("ling/csa_indexer.metal");
 pub const moe_fp8_nax = @embedFile("ling/moe_fp8_nax.metal");
 pub const ling_kda = @embedFile("ling/kda.metal");
+pub const dspark = @embedFile("ling/dspark.metal");
 pub const nemotron_sample = @embedFile("nemotron/nemotron_sample.metal");
 
 pub const core_fp4_e8m0 = @embedFile("core/fp4_e8m0.h");
