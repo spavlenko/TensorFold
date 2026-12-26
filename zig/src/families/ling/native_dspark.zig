@@ -39,7 +39,7 @@ pub const Drafter = struct {
     inv_freqs: [64]f64 = @splat(0.0),
     absorb_chunk: u32 = 16,
     snap_rows: u32 = 0,
-    confidence_floor: f64 = 0.0,
+    confidence_floor: ?f64 = null,
     step_ms: f64 = 1.0,
     window_costs: [dc.max_block + 1]lanes.config.Cost = undefined,
     window_costs_len: usize = 0,
@@ -77,7 +77,7 @@ pub const Drafter = struct {
             .c = c,
             .absorb_chunk = if (m.k.bf16_nax != null) 256 else 16,
             .snap_rows = @min(io_mod.default_snap_rows, c.window),
-            .confidence_floor = confidence_floor orelse 0.0,
+            .confidence_floor = confidence_floor,
         };
         errdefer d.deinit();
 
