@@ -197,7 +197,7 @@ pub const Pipes = struct {
         e.setPipeline(p.prompt.?.dense);
         bind(e, .{ Ref{ .buf = m.buf, .off = m.at.words }, Ref{ .buf = m.buf, .off = m.at.scales }, rot, sums });
         e.setValue(RowsArgs{ .k = m.at.c, .n = m.at.r, .rows = rows, .rate_x2 = m.at.rate_x2 }, 4);
-        e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + Prompt.rows - 1) / Prompt.rows, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + Prompt.rows - 1) / Prompt.rows, 1), mtl.Size.of(256, 1, 1));
     }
 
     /// The second half of `split` or `promptRows`, after a barrier: BF16 rows from the sums.
@@ -275,7 +275,7 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
         for (0..2) |up| {
             bind(e, .{ words, scales, desc, s.slots, s.nslots, s.x_gate, s.x_up, s.gate_up.at(up * n * c.inter * 4) });
             e.setValue(RowsArgs{ .k = c.hidden, .n = c.inter, .proj = @intCast(up) }, 8);
-            e.dispatchGroups(mtl.Size.of(c.inter / 128, slots, 1), mtl.Size.of(128, 1, 1));
+            e.dispatchGroups(mtl.Size.of(c.inter / 128, slots, 1), mtl.Size.of(256, 1, 1));
         }
     } else for (forms(c.rows)) |form| {
         e.setPipeline(p.gate_up[@backingInt(form)]);
@@ -295,7 +295,7 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
         e.setPipeline(t.experts);
         bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.act, s.down });
         e.setValue(RowsArgs{ .k = c.inter, .n = c.hidden, .proj = 2 }, 8);
-        e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(256, 1, 1));
     } else for (forms(c.rows)) |form| {
         e.setPipeline(p.down[@backingInt(form)]);
         bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.down });

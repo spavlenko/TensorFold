@@ -10,17 +10,14 @@ struct LingTfq6RowsArgs {
   uint proj;    // experts: 0 gate, 1 up, 2 down
 };
 
-// One 128x128 block as signed bytes: four simdgroups decode two rows of 16x16 tiles each.
+// One 128x128 block as signed bytes: eight simdgroups decode a row of 16x16 tiles each.
 template <uint R2>
 inline void ling_tfq6_block_t(const device uint* blk, ushort sg, ushort lane, threadgroup int8_t* out) {
   constexpr uint TW = 4u * R2;
   const Tfq6LaneConst lc = tfq6_make_lane_const<R2>(lane);
-  TF_UNROLL for (uint i = 0u; i < 2u; ++i) {
-    const uint tr = i * 4u + sg;
-    threadgroup int8_t* row = out + (tr * 16u + (uint(lane) >> 1)) * 128u + (uint(lane) & 1u) * 8u;
-    TF_UNROLL2 for (uint tc = 0u; tc < 8u; ++tc) {
-      *reinterpret_cast<threadgroup uint2*>(row + tc * 16u) = tfq6_decode_adj_u2_t<R2>(blk + (tc * 8u + tr) * TW, lc);
-    }
+  threadgroup int8_t* row = out + (sg * 16u + (uint(lane) >> 1)) * 128u + (uint(lane) & 1u) * 8u;
+  TF_UNROLL2 for (uint tc = 0u; tc < 8u; ++tc) {
+    *reinterpret_cast<threadgroup uint2*>(row + tc * 16u) = tfq6_decode_adj_u2_t<R2>(blk + (tc * 8u + sg) * TW, lc);
   }
 }
 
@@ -40,7 +37,7 @@ inline void ling_tfq6_rows(const device uint* W, const device half* sc, float un
                            threadgroup int8_t* block) {
   using namespace mpp::tensor_ops;
   constexpr auto shape = matmul2d_descriptor(BM, 128, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<shape, execution_simdgroups<4>> op;
+  matmul2d<shape, execution_simdgroups<8>> op;
   tensor<threadgroup int8_t, extents<int32_t, 128, 128>, tensor_inline> right(block, extents<int32_t, 128, 128>());
   tensor<device T, dextents<int32_t, 2>, tensor_inline> rows(const_cast<device T*>(X),
                                                                  dextents<int32_t, 2>(int(k), int(nb)));
@@ -70,7 +67,7 @@ inline void ling_tfq6_rows(const device uint* W, const device half* sc, float un
 }
 
 // A dense matrix times FP32 rotated rows: raw FP32 sums, finished by tfq6_split_out_a16. Grid (n / 128, rows / 64).
-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_tfq6_prompt_dense(
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ling_tfq6_prompt_dense(
     const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
     const device float* X [[buffer(2)]], device float* Y [[buffer(3)]], constant LingTfq6RowsArgs& a [[buffer(4)]],
     uint3 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -84,7 +81,7 @@ inline void ling_tfq6_rows(const device uint* W, const device half* sc, float un
 }
 
 // One projection of every routed expert for the rows that picked it. Grid (n / 128, slots).
-[[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_tfq6_prompt_experts(
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ling_tfq6_prompt_experts(
     const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
     const device Tfq6ExpertDesc* descs [[buffer(2)]], const device uint* slots [[buffer(3)]],
     const device uint* nslots [[buffer(4)]], const device half* X [[buffer(5)]], const device half* X_up [[buffer(6)]],
