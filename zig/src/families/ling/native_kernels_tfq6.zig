@@ -221,8 +221,8 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.setPipeline(p.plan);
     bind(e, .{ picks, s.slots, s.nslots, s.pairs, s.where });
     e.setValue(PlanArgs{ .pairs = n, .experts = c.experts }, 5);
-    e.setThreadgroupMemory(std.mem.alignForward(usize, @as(usize, c.experts) * 4, 16), 0);
-    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1, 1, 1));
+    for (0..2) |i| e.setThreadgroupMemory(std.mem.alignForward(usize, @as(usize, c.experts) * 4, 16), i);
+    e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
     e.barrier();
 
     e.setPipeline(p.prep);

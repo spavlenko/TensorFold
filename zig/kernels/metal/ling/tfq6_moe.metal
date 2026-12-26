@@ -5,27 +5,44 @@ struct LingTfq6PlanArgs {
   uint experts;
 };
 
-// Groups the picks by expert, in expert order and then pair order: slots of [expert, first, count]. One thread.
-kernel void tf_ling_tfq6_plan(const device uint* ids [[buffer(0)]], device uint* slots [[buffer(1)]],
-                              device uint* nslots [[buffer(2)]], device uint* pairs [[buffer(3)]],
-                              device uint* where [[buffer(4)]], constant LingTfq6PlanArgs& a [[buffer(5)]],
-                              threadgroup uint* next [[threadgroup(0)]]) {
-  for (uint e = 0u; e < a.experts; ++e) next[e] = 0u;
-  for (uint p = 0u; p < a.pairs; ++p) next[ids[p]] += 1u;
-  uint at = 0u, n = 0u;
-  for (uint e = 0u; e < a.experts; ++e) {
-    const uint count = next[e];
-    if (count == 0u) continue;
-    slots[3u * n] = e;
-    slots[3u * n + 1u] = at;
-    slots[3u * n + 2u] = count;
-    next[e] = at;
-    at += count;
-    ++n;
+// Groups the picks by expert, in expert order and then pair order: slots of [expert, first, count]. 256 threads.
+[[kernel, max_total_threads_per_threadgroup(256)]] void tf_ling_tfq6_plan(
+    const device uint* ids [[buffer(0)]], device uint* slots [[buffer(1)]], device uint* nslots [[buffer(2)]],
+    device uint* pairs [[buffer(3)]], device uint* where [[buffer(4)]], constant LingTfq6PlanArgs& a [[buffer(5)]],
+    threadgroup atomic_uint* count [[threadgroup(0)]], threadgroup uint* first [[threadgroup(1)]],
+    uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup uint2 part[8];
+  for (uint e = t; e < a.experts; e += 256u) atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint p = t; p < a.pairs; p += 256u) atomic_fetch_add_explicit(&count[ids[p]], 1u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint2 total = 0u; // pairs and slots of the experts before this block of 256
+  for (uint block = 0u; block < a.experts; block += 256u) {
+    const uint e = block + t;
+    const uint n = e < a.experts ? atomic_load_explicit(&count[e], memory_order_relaxed) : 0u;
+    const uint2 mine = uint2(n, n != 0u ? 1u : 0u);
+    uint2 before = simd_prefix_exclusive_sum(mine);
+    if (lane == 31u) part[sg] = before + mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    before += total;
+    for (uint q = 0u; q < 8u; ++q) {
+      if (q < sg) before += part[q];
+      total += part[q];
+    }
+    if (e < a.experts) first[e] = before.x;
+    if (n != 0u) {
+      slots[3u * before.y] = e;
+      slots[3u * before.y + 1u] = before.x;
+      slots[3u * before.y + 2u] = n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  nslots[0] = n;
-  for (uint p = 0u; p < a.pairs; ++p) {
-    const uint pos = next[ids[p]]++;
+  if (t == 0u) nslots[0] = total.y;
+  for (uint p = t; p < a.pairs; p += 256u) {
+    const uint e = ids[p];
+    uint pos = first[e];
+    for (uint q = 0u; q < p; ++q) pos += ids[q] == e ? 1u : 0u;
     pairs[pos] = p;
     where[p] = pos;
   }
