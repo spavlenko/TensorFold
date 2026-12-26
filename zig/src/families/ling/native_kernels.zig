@@ -536,7 +536,7 @@ pub const Kernels = struct {
         e.setPipeline(k.mla_sparse_attend);
         bind(e, .{ q, qlat, mrows, top_blocks, top_counts, olat });
         e.setValue(a, 6);
-        e.dispatchGroups(mtl.Size.of((a.heads + 3) / 4, a.rows, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of((a.heads + 7) / 8, a.rows, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn addBf16(k: *const Kernels, e: mtl.ComputeEncoder, dst: Ref, src: Ref, count: u32) void {
