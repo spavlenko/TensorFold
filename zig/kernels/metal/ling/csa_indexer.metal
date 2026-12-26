@@ -221,8 +221,11 @@ inline uint ling_csa_float_key(float v) {
     device uint* top_counts [[buffer(3)]],           // [rows] (0 => full causal, else budget)
     constant LingCsaArgs& a [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
+    threadgroup uint tied[8];
     threadgroup atomic_uint hist[256];
     threadgroup uint prefix;
     threadgroup uint want_rem;
@@ -280,25 +283,33 @@ inline uint ling_csa_float_key(float v) {
     }
 
     const uint thresh = prefix;
-    // Pass A: collect all strictly greater keys.
-    for (uint b = tid; b < n; b += 256u) {
-        if (ling_csa_float_key(sc[b]) > thresh) {
+    // Each thread's stretch of blocks: every greater key is picked, keys at the threshold are counted.
+    const uint span = (n + 255u) / 256u, from = (sg * 32u + lane) * span, to = min(from + span, n);
+    uint ties = 0u;
+    for (uint b = from; b < to; ++b) {
+        const uint key = ling_csa_float_key(sc[b]);
+        if (key > thresh) {
             const uint dst = atomic_fetch_add_explicit(&out_cnt, 1u, memory_order_relaxed);
             if (dst < k) sel[dst] = b;
+        } else if (key == thresh) {
+            ++ties;
         }
     }
+    uint at = simd_prefix_exclusive_sum(ties);
+    const uint in_sg = simd_sum(ties);
+    if (lane == 0u) tied[sg] = in_sg;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass B: deterministic tie-break on lowest block index b for keys == thresh.
-    if (tid == 0u) {
-        uint cur = atomic_load_explicit(&out_cnt, memory_order_relaxed);
-        for (uint b = 0u; b < n && cur < k; ++b) {
-            if (ling_csa_float_key(sc[b]) == thresh) {
-                sel[cur++] = b;
-            }
+    // The lowest blocks win a tie: a thread's come after the greater keys and the ties of the threads before it.
+    at += atomic_load_explicit(&out_cnt, memory_order_relaxed);
+    for (uint g = 0u; g < sg; ++g) at += tied[g];
+    for (uint b = from; b < to && ties > 0u && at < k; ++b) {
+        if (ling_csa_float_key(sc[b]) == thresh) {
+            sel[at++] = b;
+            --ties;
         }
-        top_counts[row] = cur;
     }
+    if (tid == 0u) top_counts[row] = k;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Bitonic sort sel[0..511] ascending (pad unused tail if k < 512 with 0xFFFFFFFF).
