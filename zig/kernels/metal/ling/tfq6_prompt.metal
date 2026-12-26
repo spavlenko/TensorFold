@@ -75,9 +75,15 @@ inline void ling_tfq6_rows(const device uint* W, const device half* sc, float un
   threadgroup int8_t block[128 * 128];
   const uint rb = gid.x, first = gid.y * 64u, n_bc = a.k >> 7;
   if (rb >= (a.n >> 7) || first >= a.rows) return;
-  ling_tfq6_rows<64>(words + ulong(rb) * n_bc * (256ul * a.rate_x2), scales + ulong(rb) * n_bc,
-                     TFQ6_UNIT_TBL[a.rate_x2], a.rate_x2, X + ulong(first) * a.k,
-                     Y + ulong(first) * a.n + rb * 128u, a.k, a.n, min(64u, a.rows - first), sg, lane, block);
+  const device uint* W = words + ulong(rb) * n_bc * (256ul * a.rate_x2);
+  const device half* sc = scales + ulong(rb) * n_bc;
+  const device float* x = X + ulong(first) * a.k;
+  device float* y = Y + ulong(first) * a.n + rb * 128u;
+  const float unit = TFQ6_UNIT_TBL[a.rate_x2];
+  const uint nb = min(64u, a.rows - first);
+  if (nb > 48u) ling_tfq6_rows<64>(W, sc, unit, a.rate_x2, x, y, a.k, a.n, nb, sg, lane, block);
+  else if (nb > 32u) ling_tfq6_rows<48>(W, sc, unit, a.rate_x2, x, y, a.k, a.n, nb, sg, lane, block);
+  else ling_tfq6_rows<32>(W, sc, unit, a.rate_x2, x, y, a.k, a.n, nb, sg, lane, block);
 }
 
 // One projection of every routed expert for the rows that picked it. Grid (n / 128, slots).
