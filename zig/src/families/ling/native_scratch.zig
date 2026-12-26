@@ -4,6 +4,7 @@ const mtl = @import("metal");
 const Config = @import("config.zig").Config;
 const kernels = @import("native_kernels.zig");
 const tfq6_kernels = @import("native_kernels_tfq6.zig");
+const tfq6 = @import("native_tfq6.zig");
 const State = @import("native_state.zig").State;
 const Ref = kernels.Ref;
 
@@ -145,8 +146,8 @@ pub const Scratch = struct {
     part: mtl.Buffer,
     rot: mtl.Buffer,
 
-    /// What a TFQ6 pack adds: `rot_cols` FP32 a row for a rotated input, and the routed experts' room in `work_sc`.
-    pub const Tfq6Need = struct { rot_cols: u32 = 0, routed: bool = false };
+    /// What a TFQ6 pack adds: the rotation scratch for its widest step, and the routed experts' room in `work_sc`.
+    pub const Tfq6Need = struct { widest: tfq6.Rotations.Step = .{}, routed: bool = false };
 
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32) !Scratch {
         return initOpts(device, c, rows_max, rows_max, rows_max, true, .{});
@@ -234,7 +235,7 @@ pub const Scratch = struct {
             .{ "sample_cfg", LR * 4 * 4 },
             .{ "sample_kcap", LR * 4 },
             .{ "part", if (need_part) kernels.partFloats(rows_max) * 4 else 16 },
-            .{ "rot", R * tfq6_need.rot_cols * 4 },
+            .{ "rot", tfq6.Rotations.scratchBytes(R, tfq6_need.widest) },
         };
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         inline for (sizes) |b| {

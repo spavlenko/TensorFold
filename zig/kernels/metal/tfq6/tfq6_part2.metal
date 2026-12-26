@@ -313,6 +313,88 @@ kernel void tfq6_prefill_a8_impl(
 #endif
 }
 
+// One 16-row tile a threadgroup: simdgroups share its blocks, whose sums are folded in order as in the m1 kernel.
+template <uint FIXED_RATE, uint ROWS>
+inline void tfq6_split_blocks_a16(
+    const device uint* blk0, uint tw, uint r2, const device float* X, uint k, uint n_bc, uint bc0, uint bc1, ushort lane, threadgroup float* sums
+) {
+    const uint col8 = (uint(lane) & 1u) * 8u;
+    for (uint bc = bc0; bc < bc1; ++bc) {
+        float b[ROWS];
+        TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) b[m] = 0.0f;
+        for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            char4 w0, w1;
+            tfq6_decode_lane8<FIXED_RATE>(blk0 + (ulong(bc) * 64ul + 8u * tc8) * ulong(tw), r2, lane, w0, w1);
+            const uint xoff = bc * 128u + tc8 * 16u + col8;
+            TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) {
+                const device float4* xp = reinterpret_cast<const device float4*>(X + ulong(m) * k + xoff);
+                b[m] = tfq6_fma8_exact(w0, w1, xp[0], xp[1], b[m]);
+            }
+        }
+        TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) sums[(m * n_bc + bc) * 32u + lane] = b[m];
+    }
+}
+
+// Uniform rates only. Writes FP32 rows of P.n rotated values; tfq6_split_out_a16 finishes them.
+template <uint FIXED_RATE>
+[[kernel, max_total_threads_per_threadgroup(256)]] void tfq6_decode_split_a16_impl(
+    const device uint* W              [[buffer(0)]],
+    const device half* scales         [[buffer(1)]],
+    const device float* X_rot         [[buffer(2)]],
+    device float* OUT                 [[buffer(3)]],
+    constant Tfq6Params& P            [[buffer(7)]],
+    threadgroup float* sums           [[threadgroup(0)]],
+    uint tile                         [[threadgroup_position_in_grid]],
+    ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort n_sg                       [[simdgroups_per_threadgroup]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    const uint n_bc = P.k >> 7, rb = tile >> 3;
+    const uint r2 = (FIXED_RATE >= 3u) ? FIXED_RATE : P.rate_x2, tw = 4u * r2;
+    const device uint* blk0 = W + (ulong(rb) * n_bc * 64ul + (tile & 7u)) * ulong(tw);
+    const uint bc0 = uint(sg) * n_bc / n_sg, bc1 = (uint(sg) + 1u) * n_bc / n_sg;
+#define TFQ6_SPLIT_ARM(R) case R: tfq6_split_blocks_a16<FIXED_RATE, R>(blk0, tw, r2, X_rot, P.k, n_bc, bc0, bc1, lane, sums); break;
+    switch (P.rows) {
+        TFQ6_SPLIT_ARM(1u) TFQ6_SPLIT_ARM(2u) TFQ6_SPLIT_ARM(3u) TFQ6_SPLIT_ARM(4u)
+        TFQ6_SPLIT_ARM(5u) TFQ6_SPLIT_ARM(6u) TFQ6_SPLIT_ARM(7u) TFQ6_SPLIT_ARM(8u)
+    }
+#undef TFQ6_SPLIT_ARM
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const device half* sc_row = scales + ulong(rb) * n_bc;
+    const float unit = tfq6_unit_f32(r2);
+    for (uint m = sg; m < P.rows; m += n_sg) {
+        float acc = 0.0f;
+        for (uint bc = 0u; bc < n_bc; ++bc) acc = fma(sums[(m * n_bc + bc) * 32u + lane], float(sc_row[bc]) * unit, acc);
+        acc += simd_shuffle_xor(acc, 1);
+        if ((lane & 1u) == 0u) OUT[ulong(m) * P.n + tile * 16u + (uint(lane) >> 1)] = acc;
+    }
+}
+
+template <typename T_OUT>
+kernel void tfq6_split_out_a16_impl(
+    const device float* Y             [[buffer(0)]],
+    device T_OUT* OUT                 [[buffer(1)]],
+    const device half* sv             [[buffer(2)]],
+    constant Tfq6Params& P            [[buffer(3)]],
+    uint2 gid                         [[threadgroup_position_in_grid]],
+    ushort lane                       [[thread_index_in_simdgroup]]
+) {
+    const uint r0 = gid.x * 128u;
+    const device float* ys = Y + ulong(gid.y) * P.n + r0;
+    float4 v = float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
+    tfq6_fwht128_simd4(v, lane);
+    if (P.has_sv != 0u) {
+        const device half* svp = sv + r0;
+        v *= float4(float(svp[lane]), float(svp[lane + 32u]), float(svp[lane + 64u]), float(svp[lane + 96u]));
+    }
+    tfq6_store4_padded(OUT + ulong(gid.y) * P.ldo, r0, P.orig_n, lane, v, P.add_res);
+}
+
+template [[host_name("tfq6_decode_split_a16")]]     [[kernel]] decltype(tfq6_decode_split_a16_impl<0u>)      tfq6_decode_split_a16_impl<0u>;
+template [[host_name("tfq6_decode_split_a16_r12")]] [[kernel]] decltype(tfq6_decode_split_a16_impl<12u>)     tfq6_decode_split_a16_impl<12u>;
+template [[host_name("tfq6_split_out_a16_bf16")]]   [[kernel]] decltype(tfq6_split_out_a16_impl<bfloat>)     tfq6_split_out_a16_impl<bfloat>;
+
 // Universal (all 10 rates + FLAG_PER_ROWBLK_RATE) instantiations
 template [[host_name("tfq6_decode_m1_a16_bf16")]]  [[kernel]] decltype(tfq6_decode_m1_a16_impl<0u, bfloat>)  tfq6_decode_m1_a16_impl<0u, bfloat>;
 template [[host_name("tfq6_decode_m1_a16_f32")]]   [[kernel]] decltype(tfq6_decode_m1_a16_impl<0u, float>)   tfq6_decode_m1_a16_impl<0u, float>;
