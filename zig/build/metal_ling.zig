@@ -7,6 +7,12 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .target = target,
         .optimize = optimize,
     });
+    const tfq6 = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/ling/core_tfq6.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "core", .module = engine }},
+    });
     const ling = b.createModule(.{
         .root_source_file = b.path("zig/src/families/ling/ling.zig"),
         .target = target,
@@ -21,6 +27,7 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
                 .optimize = optimize,
                 .imports = &.{.{ .name = "core", .module = engine }},
             }) },
+            .{ .name = "tfq6", .module = tfq6 },
             .{ .name = "lanes", .module = lanes },
         },
     });
@@ -58,5 +65,15 @@ pub fn addTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
         .link_libc = true,
         .imports = &.{.{ .name = "metal", .module = metal }},
     });
-    b.step("test-ling-metal-host", "Lossless Ling Metal host-side refusal and layout unit tests").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = guard_mod })).step);
+    const host_step = b.step("test-ling-metal-host", "Lossless Ling Metal host-side refusal and layout unit tests");
+    host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = guard_mod })).step);
+    // TFQ6 packs: shard views, expert descriptors and refusals on tiny files, through core's reader; no device
+    const tfq6_mod = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/ling/native_tfq6.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "tfq6", .module = ling.import_table.get("tfq6").? } },
+    });
+    host_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tfq6_mod })).step);
 }
