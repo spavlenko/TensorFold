@@ -265,6 +265,40 @@ test "Ling TFQ6 scratch: a 512-row step's rotations and the routed experts' slic
     for (0..native.Rotations.max) |i| try t.expect(full.place(key(i, 128), 1, cap).?.fresh);
     try t.expectEqual(@as(?native.Rotations.Slot, null), full.place(key(99, 128), 1, cap));
 
+    // sized for its widest step, at 32 rows as at 512, the scratch holds every small step's split sums too
+    const steps = [_]native.Rotations.Step{
+        .{ .cols = 5 * hidden, .out = 5 * 8192 }, // KDA: q, k, v, f, g
+        .{ .cols = 2 * hidden, .out = 2 * 10240 }, // a dense MLP's gate and up
+        .{ .cols = 10240, .out = hidden }, // its down
+        .{ .cols = 2 * hidden, .out = 1536 + 576 }, // MLA's first products
+    };
+    var widest: native.Rotations.Step = .{};
+    for (steps) |step| widest = widest.widest(step);
+    try t.expectEqual(native.Rotations.Step{ .cols = 5 * hidden, .out = 5 * 8192 }, widest);
+    for ([_]usize{ 32, rows }) |rows_max| {
+        const room = native.Rotations.scratchBytes(rows_max, widest);
+        for (steps) |step| for (1..rows_max + 1) |n| {
+            var one: native.Rotations = .{};
+            try t.expect(one.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = step.cols, .orig_c = step.cols }, n, room) != null);
+            const small = n <= 16 and (step.out <= 128 * 128 or n <= 2);
+            try t.expectEqual(small, one.splits(n, step.out, room));
+            if (small) try t.expect(one.used + n * step.out * 4 <= room);
+        };
+    }
+    // a graph whose widest step is one narrow, tall matrix: the sums need the room added for them, to the byte
+    const lone: native.Rotations.Step = .{ .cols = hidden, .out = 128 * 128 };
+    var tall: native.Rotations = .{};
+    _ = tall.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = hidden, .orig_c = hidden }, 16, cap).?;
+    try t.expect(tall.splits(16, lone.out, native.Rotations.scratchBytes(32, lone)));
+    try t.expect(!tall.splits(16, lone.out, 32 * hidden * 4));
+    var wide: native.Rotations = .{};
+    _ = wide.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = 32768 + 128, .orig_c = 32768 + 128 }, 1, cap).?;
+    try t.expect(!wide.splits(1, 128, cap));
+    // without a rotated input there is nothing to split, and sums that do not fit are refused
+    const none: native.Rotations = .{};
+    try t.expect(!none.splits(1, 128, cap));
+    try t.expect(!r.splits(1, 128, cap));
+
     // the routed experts at Ling-3.3-flash's sizes: each slice ends where the next begins or before, in order
     const s = native.ExpertScratch.of(rows, 8, hidden, 1280);
     const sizes = native.ExpertScratch.sizes(rows, 8, hidden, 1280);

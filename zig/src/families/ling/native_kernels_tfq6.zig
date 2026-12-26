@@ -44,6 +44,9 @@ pub const Pipes = struct {
     /// [0] decodes any rate; [n] is the library's fixed-rate form for rate_x2 == n, where it has one.
     decode_one: [rates]?mtl.Pipeline,
     decode_rows: [rates]?mtl.Pipeline,
+    /// The same choice for small steps: a tile's blocks split between simdgroups, finished by `split_out`.
+    decode_split: [rates]?mtl.Pipeline,
+    split_out: mtl.Pipeline,
     plan: mtl.Pipeline,
     prep: mtl.Pipeline,
     gate_up: [4]mtl.Pipeline,
@@ -59,17 +62,18 @@ pub const Pipes = struct {
         const dense = try mtl.Library.fromSource(device, sources.tfq6_dense, mtl.CompileOptions.mlx());
         defer dense.deinit();
         p.rotate = try mtl.Pipeline.init(device, dense, "tfq6_fwht128_x_a16_bf16", false);
-        p.decode_one = @splat(null);
-        p.decode_rows = @splat(null);
-        p.decode_one[0] = try mtl.Pipeline.init(device, dense, "tfq6_decode_m1_a16_bf16", false);
-        p.decode_rows[0] = try mtl.Pipeline.init(device, dense, "tfq6_decode_mtp_a16_bf16", false);
-        for (1..rates) |r| {
-            // most rates have no fixed form: the lookup keeps its message instead of logging an error
-            var buf: [48]u8 = undefined;
-            var said: [256]u8 = undefined;
-            var said_len: usize = 0;
-            p.decode_one[r] = mtl.Pipeline.initWithLog(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_m1_a16_bf16_r{d}", .{r}), false, &said, &said_len) catch null;
-            p.decode_rows[r] = mtl.Pipeline.initWithLog(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_mtp_a16_bf16_r{d}", .{r}), false, &said, &said_len) catch null;
+        p.split_out = try mtl.Pipeline.init(device, dense, "tfq6_split_out_a16_bf16", false);
+        inline for (.{ "decode_one", "decode_rows", "decode_split" }, .{ "tfq6_decode_m1_a16_bf16", "tfq6_decode_mtp_a16_bf16", "tfq6_decode_split_a16" }) |field, name| {
+            const set = &@field(p, field);
+            set.* = @splat(null);
+            set[0] = try mtl.Pipeline.init(device, dense, name, false);
+            for (1..rates) |r| {
+                // most rates have no fixed form: the lookup keeps its message instead of logging an error
+                var buf: [48]u8 = undefined;
+                var said: [256]u8 = undefined;
+                var said_len: usize = 0;
+                set[r] = mtl.Pipeline.initWithLog(device, dense, try std.fmt.bufPrint(&buf, name ++ "_r{d}", .{r}), false, &said, &said_len) catch null;
+            }
         }
         const moe = try mtl.Library.fromSource(device, sources.tfq6_moe, mtl.CompileOptions.mlx());
         defer moe.deinit();
@@ -90,11 +94,12 @@ pub const Pipes = struct {
     pub fn deinit(p: *Pipes) void {
         for (&p.gate_up) |*x| x.deinit();
         for (&p.down) |*x| x.deinit();
-        for (p.decode_one, p.decode_rows) |one, many| {
+        for (p.decode_one, p.decode_rows, p.decode_split) |one, many, split_form| {
             if (one) |x| x.deinit();
             if (many) |x| x.deinit();
+            if (split_form) |x| x.deinit();
         }
-        inline for (.{ "rotate", "plan", "prep", "swiglu", "down_out", "sum" }) |f| @field(p, f).deinit();
+        inline for (.{ "rotate", "split_out", "plan", "prep", "swiglu", "down_out", "sum" }) |f| @field(p, f).deinit();
     }
 
     fn args(m: *const native.Matrix, rows: u32, ldx: u32, ldo: u32) DenseArgs {
@@ -139,6 +144,30 @@ pub const Pipes = struct {
         e.setValue(args(m, rows, m.at.c, ldo), 7);
         // several rows: four simdgroups take two 16-row tiles each, so a loaded input serves both
         e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + 7) / 8, 1), mtl.Size.of(if (rows > 1) 128 else 256, 1, 1));
+    }
+
+    /// `decode` for a small step: more threads a tile, the same sums, left as FP32 rows in `sums` for `splitOut`.
+    pub fn split(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, rot: Ref, sums: Ref, rows: u32) void {
+        e.setPipeline(decoder(&p.decode_split, m.at.rate_x2));
+        const most = @min(8, 32768 / m.at.c); // rows whose block sums fit the threadgroup memory
+        const launches = (rows + most - 1) / most;
+        const each = (rows + launches - 1) / launches;
+        var r: u32 = 0;
+        while (r < rows) : (r += each) {
+            const n = @min(each, rows - r);
+            bind(e, .{ Ref{ .buf = m.buf, .off = m.at.words }, Ref{ .buf = m.buf, .off = m.at.scales }, rot.at(@as(usize, r) * m.at.c * 4), sums.at(@as(usize, r) * m.at.r * 4) });
+            e.setValue(args(m, n, m.at.c, m.at.r), 7);
+            e.setThreadgroupMemory(@as(usize, n) * m.at.c, 0);
+            e.dispatchGroups(mtl.Size.of(m.at.r / 16, 1, 1), mtl.Size.of(256, 1, 1));
+        }
+    }
+
+    /// The second half of `split`, after a barrier: BF16 rows from the sums.
+    pub fn splitOut(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, sums: Ref, out: Ref, rows: u32, ldo: u32) void {
+        e.setPipeline(p.split_out);
+        bind(e, .{ sums, out, Ref{ .buf = m.buf, .off = m.at.sv orelse 0 } });
+        e.setValue(args(m, rows, m.at.c, ldo), 3);
+        e.dispatchGroups(mtl.Size.of(m.at.r / 128, rows, 1), mtl.Size.of(32, 1, 1));
     }
 };
 

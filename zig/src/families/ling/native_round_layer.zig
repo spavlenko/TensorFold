@@ -27,7 +27,7 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
     var from: usize = 0;
     while (from < products.len) {
         var slices: tfq6.Rotations = .{};
-        var groups: u32 = 0;
+        var out: usize = 0;
         var to = from;
         fit: while (to < products.len) : (to += 1) {
             const p = &products[to];
@@ -35,14 +35,15 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
             for (p.w.tfq6.parts[0..p.w.tfq6.n]) |*m| {
                 const slot = slices.place(rotation(p, m), rows_n, cap) orelse break :fit;
                 if (slot.fresh) g.tfq6_pipes.?.rotateInput(e, m, p.x, rot.at(slot.at), rows_n, p.K);
-                groups += m.at.r / 128;
+                out += m.at.r;
             }
         }
         // the scratch holds any one product (rotCols), so a step is cut only between products
         if (to == from) @panic("ling: the TFQ6 rotation scratch is smaller than one product");
         if (slices.n > 0) e.barrier();
-        // a few rows sharing a launch of a small step leave cores idle: each row gets its own, with the same sums
-        const each: u32 = if (rows_n <= 16 and groups <= 128) 1 else rows_n;
+        // a step too small to fill the cores splits each tile's blocks between simdgroups, with the same sums
+        const split = slices.splits(rows_n, out, cap);
+        var sums = rot.at(slices.used);
         for (products[from..to]) |*p| switch (p.w) {
             .bf16 => linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out),
             .tfq6 => |*t| {
@@ -51,42 +52,55 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
                 var col: usize = 0;
                 for (t.parts[0..t.n]) |*m| {
                     const x = rot.at(slices.place(rotation(p, m), rows_n, cap).?.at);
-                    var r: usize = 0;
-                    while (r < rows_n) : (r += each) g.tfq6_pipes.?.decode(e, m, x.at(r * m.at.c * 4), p.y.at((r * p.N + col) * 2), each, p.N);
+                    if (split) g.tfq6_pipes.?.split(e, m, x, sums, rows_n) else g.tfq6_pipes.?.decode(e, m, x, p.y.at(col * 2), rows_n, p.N);
+                    sums = sums.at(@as(usize, rows_n) * m.at.r * 4);
                     col += m.at.orig_r;
                 }
             },
         };
+        if (split) {
+            e.barrier();
+            sums = rot.at(slices.used);
+            for (products[from..to]) |*p| if (p.w == .tfq6) {
+                var col: usize = 0;
+                for (p.w.tfq6.parts[0..p.w.tfq6.n]) |*m| {
+                    g.tfq6_pipes.?.splitOut(e, m, sums, p.y.at(col * 2), rows_n, p.N);
+                    sums = sums.at(@as(usize, rows_n) * m.at.r * 4);
+                    col += m.at.orig_r;
+                }
+            };
+        }
         if (slices.n > 0) e.barrier();
         from = to;
     }
 }
 
-fn cols(list: []const ?Linear) u32 {
-    var n: u32 = 0;
+fn stepOf(list: []const ?Linear) tfq6.Rotations.Step {
+    var s: tfq6.Rotations.Step = .{};
     for (list) |w| if (w != null and w.? == .tfq6) for (w.?.tfq6.parts[0..w.?.tfq6.n]) |m| {
-        n += m.at.c;
+        s.cols += m.at.c;
+        s.out += m.at.r;
     };
-    return n;
+    return s;
 }
 
-fn layerRotCols(w: *const Layer) u32 {
+fn layerWidest(w: *const Layer) tfq6.Rotations.Step {
     const attn = switch (w.attn) {
-        .kda => |a| cols(&.{ a.qkv, a.f, a.b, a.g }),
-        .mla => |a| cols(&.{ a.qa orelse a.qb, a.kva, a.g }),
+        .kda => |a| stepOf(&.{ a.qkv, a.f, a.b, a.g }),
+        .mla => |a| stepOf(&.{ a.qa orelse a.qb, a.kva, a.g }),
     };
     const mlp: ?DenseWeights = switch (w.mlp) {
         .dense => |d| d,
         .moe => |m| m.shared,
     };
-    return @max(attn, if (mlp) |d| cols(&.{ d.gate, d.up }) else 0);
+    return attn.widest(if (mlp) |d| stepOf(&.{ d.gate, d.up }) else .{});
 }
 
-/// FP32 values a row that the widest step of `project` rotates: sizes the `rot` scratch.
-pub fn rotCols(g: *const Graph) u32 {
-    var most: u32 = g.tfq6.dense.rot_cols;
-    for (g.layers) |*w| most = @max(most, layerRotCols(w));
-    if (g.mtp) |*m| most = @max(most, layerRotCols(&m.layer));
+/// The widest step `project` runs for this graph, inputs and outputs: sizes the `rot` scratch.
+pub fn widestStep(g: *const Graph) tfq6.Rotations.Step {
+    var most = g.tfq6.dense.widest;
+    for (g.layers) |*w| most = most.widest(layerWidest(w));
+    if (g.mtp) |*m| most = most.widest(layerWidest(&m.layer));
     return most;
 }
 

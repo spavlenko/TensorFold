@@ -75,8 +75,8 @@ fn closeShard(s: Shard) void {
 /// The files tfq6-convert wrote, found by the names in its manifest.
 pub const Dense = struct {
     shards: std.ArrayList(Shard) = .empty,
-    /// The widest padded input any matrix handed out takes: sizes the rotation scratch.
-    rot_cols: u32 = 0,
+    /// The widest padded sizes of any matrix handed out: the least the rotation scratch has to hold.
+    widest: Rotations.Step = .{},
 
     pub fn open(a: A, io: std.Io, device: mtl.Device, dir: []const u8, why: *Why) !Dense {
         var arena = std.heap.ArenaAllocator.init(a);
@@ -97,7 +97,7 @@ pub const Dense = struct {
     /// The matrix stored for `module`, null when no shard holds it.
     pub fn find(d: *Dense, module: []const u8, rows: u32, cols: u32, why: *Why) !?Matrix {
         for (d.shards.items) |s| if (try place(s.view, module, rows, cols, why)) |at| {
-            d.rot_cols = @max(d.rot_cols, at.c);
+            d.widest = d.widest.widest(.{ .cols = at.c, .out = at.r });
             return .{ .buf = s.buf, .at = at };
         };
         return null;
@@ -205,6 +205,15 @@ pub fn loadExperts(a: A, io: std.Io, device: mtl.Device, dir: []const u8, c: *co
 /// A step's rotated inputs in the rotation scratch: each distinct one gets a slice of its own, FP32 rows.
 pub const Rotations = struct {
     pub const max = 8;
+    /// A step's padded sizes, summed over its TFQ6 matrices: FP32 inputs a row and FP32 outputs a row.
+    pub const Step = struct {
+        cols: u32 = 0,
+        out: u32 = 0,
+
+        pub fn widest(a: Step, b: Step) Step {
+            return .{ .cols = @max(a.cols, b.cols), .out = @max(a.out, b.out) };
+        }
+    };
     /// Two products share a rotation when they read the same rows through the same signs and padded width.
     pub const Key = struct { x: usize, x_off: usize, signs: usize, su: ?usize, c: u32, orig_c: u32 };
     pub const Slot = struct { at: usize, fresh: bool };
@@ -213,6 +222,20 @@ pub const Rotations = struct {
     at: [max]usize = undefined,
     n: usize = 0,
     used: usize = 0,
+
+    /// A step small enough for the split decoder, whose sums of `out` FP32 a row lie behind the rotated inputs.
+    pub fn splits(r: *const Rotations, rows: usize, out: usize, cap: usize) bool {
+        // one row's block sums of a matrix have to fit a threadgroup's 32 KiB
+        for (r.keys[0..r.n]) |k| if (k.c > 32768) return false;
+        return r.n > 0 and rows <= 16 and (out <= 128 * 128 or rows <= 2) and r.used + rows * out * 4 <= cap;
+    }
+
+    /// The scratch for rounds of `rows_max` rows: the widest step's inputs, and room for any split step's sums.
+    pub fn scratchBytes(rows_max: usize, widest: Step) usize {
+        const out: usize = widest.out;
+        const few: usize = @min(out, 128 * 128); // typed: @min alone gives too narrow a type to multiply in
+        return rows_max * widest.cols * 4 + @max(16 * few, 2 * out) * 4;
+    }
 
     /// `key`'s slice in a scratch of `cap` bytes, `fresh` when nothing rotated it yet; null when it does not fit.
     pub fn place(r: *Rotations, key: Key, rows: usize, cap: usize) ?Slot {
