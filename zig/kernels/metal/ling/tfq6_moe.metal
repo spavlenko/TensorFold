@@ -10,6 +10,7 @@ struct LingTfq6PlanArgs {
     const device uint* ids [[buffer(0)]], device uint* slots [[buffer(1)]], device uint* nslots [[buffer(2)]],
     device uint* pairs [[buffer(3)]], device uint* where [[buffer(4)]], constant LingTfq6PlanArgs& a [[buffer(5)]],
     threadgroup atomic_uint* count [[threadgroup(0)]], threadgroup uint* first [[threadgroup(1)]],
+    threadgroup atomic_uint* ahead [[threadgroup(2)]],
     uint t [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
   threadgroup uint2 part[8];
@@ -39,14 +40,28 @@ struct LingTfq6PlanArgs {
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (t == 0u) nslots[0] = total.y;
-  for (uint e = t; e < a.experts; e += 256u) {
-    uint pos = first[e];
-    const uint end = pos + atomic_load_explicit(&count[e], memory_order_relaxed);
-    for (uint p = 0u; pos < end; ++p) {
-      if (ids[p] != e) continue;
+  // a thread places one pair of each 256: after the pairs of its expert before them, and those ahead of it in them
+  for (uint i = t; i < a.experts * 8u; i += 256u) atomic_store_explicit(&ahead[i], 0u, memory_order_relaxed);
+  for (uint e = t; e < a.experts; e += 256u) atomic_store_explicit(&count[e], first[e], memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint p = t; p < a.pairs + t; p += 256u) {
+    const bool live = p < a.pairs;
+    const uint e = live ? ids[p] : 0u;
+    if (live) atomic_fetch_or_explicit(&ahead[e * 8u + sg], 1u << lane, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live) {
+      uint pos = atomic_load_explicit(&count[e], memory_order_relaxed);
+      for (uint q = 0u; q < sg; ++q) pos += popcount(atomic_load_explicit(&ahead[e * 8u + q], memory_order_relaxed));
+      pos += popcount(atomic_load_explicit(&ahead[e * 8u + sg], memory_order_relaxed) & ((1u << lane) - 1u));
       pairs[pos] = p;
-      where[p] = pos++;
+      where[p] = pos;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (live) {
+      atomic_fetch_add_explicit(&count[e], 1u, memory_order_relaxed);
+      atomic_store_explicit(&ahead[e * 8u + sg], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
