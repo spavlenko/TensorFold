@@ -496,7 +496,7 @@ pub const Kernels = struct {
         e.setPipeline(k.bf16_moe_down_combine);
         bind(e, .{ act, desc, picks, weights, shared, out });
         e.setValue(a, 6);
-        e.dispatchGroups(mtl.Size.of((a.hidden + 3) / 4, a.rows, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of(a.rows, (a.hidden + 3) / 4, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn csaUpdateKeys(k: *const Kernels, e: mtl.ComputeEncoder, wk_out: Ref, wkg_out: Ref, wk_gate_ape: Ref, k_norm_w: Ref, k_norm_b: Ref, mrows: Ref, segs: Ref, angles: Ref, nseg: u32, a: CsaArgs) void {

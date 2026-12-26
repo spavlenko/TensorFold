@@ -58,7 +58,40 @@ struct LingBf16MoeArgs {
   float limit;
 };
 
-// BF16 routed expert gate/up + clamped SwiGLU: one threadgroup (32 lanes) per (pair, 4 output cols).
+// Gate/up sums of one column for N rows that picked the same expert.
+template <uint N>
+inline void ling_bf16_moe_cols(const device bfloat* x, const device bfloat* wg, const device bfloat* wu,
+                               const thread uint* pairs, device bfloat* act, constant LingBf16MoeArgs& a, uint col,
+                               uint lane) {
+  const device bfloat* xr[N];
+  float ag[N], au[N];
+  for (uint r = 0u; r < N; ++r) {
+    xr[r] = x + ulong(pairs[r] / a.top_k) * a.hidden;
+    ag[r] = au[r] = 0.0f;
+  }
+  for (uint k = lane; k < a.hidden; k += 32u) {
+    const float g = float(wg[k]), u = float(wu[k]);
+    for (uint r = 0u; r < N; ++r) {
+      const float xv = float(xr[r][k]);
+      ag[r] = fma(xv, g, ag[r]);
+      au[r] = fma(xv, u, au[r]);
+    }
+  }
+  for (uint r = 0u; r < N; ++r) {
+    const float gv = float(bfloat(simd_sum(ag[r])));
+    float uv = float(bfloat(simd_sum(au[r])));
+    if (lane != 0u) continue;
+    const float e = precise::exp(-abs(gv));
+    float silu = float(bfloat((gv < 0.0f ? gv * e : gv) / (1.0f + e)));
+    if (a.limit > 0.0f) {
+      silu = min(silu, a.limit);
+      uv = clamp(uv, -a.limit, a.limit);
+    }
+    act[ulong(pairs[r]) * a.inter + col] = bfloat(silu * uv);
+  }
+}
+
+// BF16 expert gate/up + clamped SwiGLU, 4 columns a group; a window's first pair of an expert takes the others too.
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_bf16_moe_gu(
     const device bfloat* x [[buffer(0)]],
     const device LingBf16Expert* desc [[buffer(1)]],
@@ -69,37 +102,27 @@ struct LingBf16MoeArgs {
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-  const uint pair = tg.y;
+  const uint pair = tg.y, all = a.rows * a.top_k;
   const uint col = tg.x * 4u + sg;
-  if (pair >= a.rows * a.top_k || col >= a.inter) return;
+  if (pair >= all || col >= a.inter) return;
   const int eid = picks[pair];
   if (eid < 0 || uint(eid) >= a.num_experts) {
     if (lane == 0u) act[ulong(pair) * a.inter + col] = bfloat(0.0f);
     return;
   }
-  const uint row = pair / a.top_k;
-  const device bfloat* xr = x + ulong(row) * a.hidden;
+  const bool window = a.rows <= 16u;
+  if (window) for (uint p = 0u; p < pair; ++p) if (picks[p] == eid) return;
   const device bfloat* wg = desc[uint(eid)].gate + ulong(col) * a.hidden;
   const device bfloat* wu = desc[uint(eid)].up + ulong(col) * a.hidden;
-  float ag = 0.0f, au = 0.0f;
-  for (uint k = lane; k < a.hidden; k += 32u) {
-    const float xv = float(xr[k]);
-    ag = fma(xv, float(wg[k]), ag);
-    au = fma(xv, float(wu[k]), au);
+  uint pairs[4], n = 0u;
+  for (uint p = pair; p < all; ++p) {
+    if (picks[p] == eid) pairs[n++] = p;
+    if (n == 4u) { ling_bf16_moe_cols<4>(x, wg, wu, pairs, act, a, col, lane); n = 0u; }
+    if (!window) break;
   }
-  ag = simd_sum(ag);
-  au = simd_sum(au);
-  if (lane == 0u) {
-    const float gv = float(bfloat(ag));
-    float uv = float(bfloat(au));
-    const float e = precise::exp(-abs(gv));
-    float silu = float(bfloat((gv < 0.0f ? gv * e : gv) / (1.0f + e)));
-    if (a.limit > 0.0f) {
-      silu = min(silu, a.limit);
-      uv = clamp(uv, -a.limit, a.limit);
-    }
-    act[ulong(pair) * a.inter + col] = bfloat(silu * uv);
-  }
+  if (n == 3u) ling_bf16_moe_cols<3>(x, wg, wu, pairs, act, a, col, lane);
+  else if (n == 2u) ling_bf16_moe_cols<2>(x, wg, wu, pairs, act, a, col, lane);
+  else if (n == 1u) ling_bf16_moe_cols<1>(x, wg, wu, pairs, act, a, col, lane);
 }
 
 // BF16 routed expert down + weighted sum + ungated shared add.
@@ -115,8 +138,8 @@ struct LingBf16MoeArgs {
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-  const uint row = tg.y;
-  const uint col = tg.x * 4u + sg;
+  const uint row = tg.x;
+  const uint col = tg.y * 4u + sg;
   if (row >= a.rows || col >= a.hidden) return;
   float sum = 0.0f;
   const ulong pair_base = ulong(row) * a.top_k;

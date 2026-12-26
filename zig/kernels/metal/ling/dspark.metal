@@ -132,21 +132,32 @@ struct LingDsMarkovArgs {
     qr1 = float(qr_ptr[lane + 32u]);
   }
 
-  threadgroup bfloat k_sh[DS_KEY];
+  // eight keys load, 16 bytes a thread at a time, while the eight before them are summed
+  constexpr uint LOAD = 8u, HALF = LOAD * DS_KEY;
+  threadgroup bfloat k_sh[2u * HALF];
   float m = -INFINITY;
   float l = 0.0f;
-
-  for (uint t = k_from; t < k_to; ++t) {
-    const device bfloat* kptr = ring + ulong(t % a.ring_cap) * DS_KEY;
-    k_sh[tid] = kptr[tid];
-    k_sh[tid + 256u] = kptr[tid + 256u];
-    if (tid < 64u) k_sh[tid + 512u] = kptr[tid + 512u];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (live) {
-      float dot = qr0 * float(k_sh[DS_LAT + lane]) + qr1 * float(k_sh[DS_LAT + lane + 32u]);
+  auto load = [&](uint first, threadgroup bfloat* to) {
+    for (uint u = tid; u < HALF / 8u; u += 256u) {
+      const uint t = first + u / (DS_KEY / 8u);
+      if (t >= k_to) break;
+      const device bfloat* kptr = ring + ulong(t % a.ring_cap) * DS_KEY;
+      ((threadgroup uint4*)to)[u] = ((const device uint4*)kptr)[u % (DS_KEY / 8u)];
+    }
+  };
+  uint half_at = 0u;
+  load(k_from, k_sh);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint t0 = k_from; t0 < k_to; t0 += LOAD) {
+    const threadgroup bfloat* now = k_sh + half_at;
+    half_at ^= HALF;
+    load(t0 + LOAD, k_sh + half_at);
+    const uint n = live ? min(LOAD, k_to - t0) : 0u;
+    for (uint t = 0u; t < n; ++t) {
+      const threadgroup bfloat* k = now + t * DS_KEY;
+      float dot = qr0 * float(k[DS_LAT + lane]) + qr1 * float(k[DS_LAT + lane + 32u]);
       for (uint j = 0u; j < 16u; ++j) {
-        dot = fma(ql[j], float(k_sh[lane + 32u * j]), dot);
+        dot = fma(ql[j], float(k[lane + 32u * j]), dot);
       }
       const float sc = simd_sum(dot) * a.scale;
       const float m_new = max(m, sc);
@@ -154,7 +165,7 @@ struct LingDsMarkovArgs {
       const float w = precise::exp(sc - m_new);
       l = l * alpha + w;
       for (uint j = 0u; j < 16u; ++j) {
-        acc[j] = fma(w, float(k_sh[lane + 32u * j]), acc[j] * alpha);
+        acc[j] = fma(w, float(k[lane + 32u * j]), acc[j] * alpha);
       }
       m = m_new;
     }
