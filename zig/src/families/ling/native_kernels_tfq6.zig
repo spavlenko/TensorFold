@@ -56,7 +56,7 @@ pub const Prompt = struct {
         const lib = mtl.Library.fromSourceNoLog(device, sources.tfq6_prompt, mtl.CompileOptions.mlx()) catch return null;
         defer lib.deinit();
         var p: Prompt = undefined;
-        const names = .{ std.fmt.comptimePrint("tf_ling_tfq6_prompt_split{d}", .{digits}), std.fmt.comptimePrint("tf_ling_tfq6_prompt_dense{d}", .{digits}), "tf_ling_tfq6_prompt_experts" };
+        const names = .{ "tf_ling_tfq6_prompt_split", "tf_ling_tfq6_prompt_dense", "tf_ling_tfq6_prompt_experts" };
         inline for (names, .{ "split", "dense", "experts" }, 0..) |name, field, i| {
             @field(p, field) = mtl.Pipeline.initOptional(device, lib, name, false) catch {
                 inline for (.{ "split", "dense", "experts" }, 0..) |made, j| if (j < i) @field(p, made).deinit();

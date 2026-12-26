@@ -9,6 +9,7 @@ const RowsArgs = extern struct { k: u32, n: u32, rows: u32, rate_x2: u32, proj: 
 const k = 384;
 const n = 256;
 const rate = 12;
+const digits = 2;
 const sentinel: u32 = 0x4b3c614e;
 
 fn bytes(T: type, b: mtl.Buffer, len: usize) []T {
@@ -31,7 +32,7 @@ fn value(rng: std.Random, r: usize, c: usize) f32 {
     };
 }
 
-fn check(digits: u32, rows: u32) !void {
+fn check(rows: u32) !void {
     const a = std.testing.allocator;
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
@@ -39,10 +40,9 @@ fn check(digits: u32, rows: u32) !void {
     defer device.deinit();
     const lib = try mtl.Library.fromSource(device, source, mtl.CompileOptions.mlx());
     defer lib.deinit();
-    var name: [32]u8 = undefined;
-    const split = try mtl.Pipeline.initOptional(device, lib, try std.fmt.bufPrint(&name, "tf_ling_tfq6_prompt_split{d}", .{digits}), false);
+    const split = try mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_split", false);
     defer split.deinit();
-    const dense = try mtl.Pipeline.initOptional(device, lib, try std.fmt.bufPrint(&name, "tf_ling_tfq6_prompt_dense{d}", .{digits}), false);
+    const dense = try mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_dense", false);
     defer dense.deinit();
     const queue = try device.queue();
     defer queue.deinit();
@@ -56,7 +56,7 @@ fn check(digits: u32, rows: u32) !void {
     defer for (b) |x| x.deinit();
     const x, const su, const words, const scales, const digit, const units, const out = b;
 
-    var prng = std.Random.DefaultPrng.init(rows * 16 + digits);
+    var prng = std.Random.DefaultPrng.init(rows);
     const rng = prng.random();
     rng.bytes(words.contents()[0 .. words_n * 4]);
     const s = bytes(f16, scales, blocks);
@@ -126,14 +126,12 @@ fn check(digits: u32, rows: u32) !void {
         for (0..n) |i| {
             var sum: f32 = 0;
             for (0..k / 128) |bc| {
-                var part = [2]i32{ 0, 0 };
+                var block: i32 = 0;
                 for (bc * 128..bc * 128 + 128) |c| for (0..digits) |p| {
-                    const v = @as(i32, d[p * plane + r * k + c]) * w[i * k + c];
-                    if (p == 2) part[1] += v else part[0] += v << @intCast(8 * p);
+                    block += @as(i32, d[p * plane + r * k + c]) * w[i * k + c] << @intCast(8 * p);
                 };
-                const block = @mulAdd(f32, @floatFromInt(part[1]), 65536, @floatFromInt(part[0]));
                 const scale = @as(f32, s[i / 128 * (k / 128) + bc]) * tfq6.rate_specs[rate].unitF32();
-                sum = @mulAdd(f32, block, scale * u[r * (k / 128) + bc], sum);
+                sum = @mulAdd(f32, @floatFromInt(block), scale * u[r * (k / 128) + bc], sum);
             }
             const got = y[r * n + i];
             if (std.math.isNan(sum)) try std.testing.expect(std.math.isNan(got)) else try std.testing.expectEqual(sum, got);
@@ -143,8 +141,8 @@ fn check(digits: u32, rows: u32) !void {
 }
 
 test "ling tfq6 prompt: digits and sums of every tail length are the host's" {
-    for ([_]u32{ 2, 3 }) |digits| for ([_]u32{ 17, 24, 25, 32, 33, 48, 49, 64, 65, 96, 97, 112, 113, 127, 128, 129, 145 }) |rows| {
-        errdefer std.debug.print("digits {d}, rows {d}\n", .{ digits, rows });
-        try check(digits, rows);
-    };
+    for ([_]u32{ 17, 24, 25, 32, 33, 48, 49, 64, 65, 96, 97, 112, 113, 127, 128, 129, 145 }) |rows| {
+        errdefer std.debug.print("rows {d}\n", .{rows});
+        try check(rows);
+    }
 }

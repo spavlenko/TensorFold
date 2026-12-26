@@ -38,8 +38,7 @@ struct LingTfq6SplitArgs {
   uint has_su;
 };
 
-// Rotates BF16 rows to DIG planes D of int8 digits, lowest first, and S, a power of two for each 128 columns.
-template <uint DIG>
+// Rotates BF16 rows to two planes D of int8 digits, low then high, and S, a power of two for each 128 columns.
 [[kernel, max_total_threads_per_threadgroup(32)]] void tf_ling_tfq6_prompt_split(
     const device bfloat* X [[buffer(0)]], const device half* su [[buffer(1)]], device int8_t* D [[buffer(2)]],
     device float* S [[buffer(3)]], constant LingTfq6SplitArgs& a [[buffer(4)]],
@@ -54,30 +53,28 @@ template <uint DIG>
     v *= float4(float(s[0]), float(s[32]), float(s[64]), float(s[96]));
   }
   tfq6_fwht128_simd4(v, lane, TFQ6_FWHT_SCALE);
-  constexpr int BITS = DIG == 2u ? 14 : 22;
-  constexpr float MOST = DIG == 2u ? 32639.0f : 8355711.0f; // DIG digits of 127
+  constexpr float MOST = 32639.0f; // 127 * 256 + 127, both digits at their most
   const uint4 size = as_type<uint4>(v) & 0x7fffffffu; // as integers NaN and infinity are above every number
   const float most = as_type<float>(simd_max(max(max(size.x, size.y), max(size.z, size.w))));
   float up = 0.0f, unit = 1.0f; // a block of zeros, or of less than 2^-90, is zero
   if (as_type<uint>(most) >= as_type<uint>(0x1p90f)) unit = NAN;
   else if (most >= 0x1p-90f) {
-    const uint e = as_type<uint>(most) >> 23; // most * 2^(127 + BITS - e) is in [2^BITS, 2^(BITS + 1))
-    up = as_type<float>((254u + uint(BITS) - e) << 23);
-    unit = as_type<float>((e - uint(BITS)) << 23);
+    const uint e = as_type<uint>(most) >> 23; // most * 2^(127 + 14 - e) is in [2^14, 2^15)
+    up = as_type<float>((254u + 14u - e) << 23);
+    unit = as_type<float>((e - 14u) << 23);
     if (most * up > MOST) { up *= 0.5f; unit *= 2.0f; }
   }
-  int4 n = up == 0.0f ? int4(0) : int4(rint(v * up));
+  const int4 n = up == 0.0f ? int4(0) : int4(rint(v * up));
+  const int4 low = (n << 24) >> 24, high = (n - low) >> 8;
   device int8_t* d = D + ulong(gid.y) * a.k + c0 + lane;
-  TF_UNROLL for (uint p = 0u; p < DIG; ++p, d += ulong(a.rows) * a.k) {
-    const int4 low = (n << 24) >> 24;
-    d[0] = int8_t(low.x); d[32] = int8_t(low.y); d[64] = int8_t(low.z); d[96] = int8_t(low.w);
-    n = (n - low) >> 8;
-  }
+  d[0] = int8_t(low.x); d[32] = int8_t(low.y); d[64] = int8_t(low.z); d[96] = int8_t(low.w);
+  d += ulong(a.rows) * a.k;
+  d[0] = int8_t(high.x); d[32] = int8_t(high.y); d[64] = int8_t(high.z); d[96] = int8_t(high.w);
   if (lane == 0u) S[ulong(gid.y) * (a.k >> 7) + gid.x] = unit;
 }
 
-// 128 outputs of `nb` <= BM split rows, in FP32 in block order; two digits' sum over a block is an exact integer.
-template <int BM, uint DIG>
+// 128 outputs of `nb` <= BM split rows, in FP32 in block order; the sum over a block is an exact integer.
+template <int BM>
 inline void ling_tfq6_split_rows(const device uint* W, const device half* sc, float unit, uint r2,
                                  const device int8_t* D, ulong plane, const device float* S, device float* Y, uint k,
                                  uint n, uint nb, ushort sg, ushort lane, threadgroup int8_t* block) {
@@ -93,7 +90,7 @@ inline void ling_tfq6_split_rows(const device uint* W, const device half* sc, fl
   auto plane_of = [&](uint p) {
     return Rows(const_cast<device int8_t*>(D + ulong(p) * plane), dextents<int32_t, 2>(int(k), int(nb)));
   };
-  auto low = plane_of(0u), mid = plane_of(1u), top = plane_of(DIG - 1u);
+  auto low = plane_of(0u), high = plane_of(1u);
   using Part = decltype(low.template slice<128, BM>(0, 0));
   using Sum = decltype(mul.template get_destination_cooperative_tensor<Part, Block, int32_t>());
   auto at_of = mul.template get_destination_cooperative_tensor<Part, Block, int32_t>();
@@ -116,17 +113,14 @@ inline void ling_tfq6_split_rows(const device uint* W, const device half* sc, fl
       }
     };
     auto sum = mul.template get_destination_cooperative_tensor<Part, Block, int32_t>();
-    auto high = mul.template get_destination_cooperative_tensor<Part, Block, int32_t>();
-    if (DIG == 3u) run(mul, top, high);
-    run(mul, mid, sum);
+    run(mul, high, sum);
     TF_UNROLL for (ushort i = 0; i < held; ++i) sum[i] <<= 8;
     run(add, low, sum);
     const float scale = float(sc[bc]) * unit;
     TF_UNROLL for (ushort i = 0; i < held; ++i) {
       if (!sum.is_valid_element(i)) continue;
       const uint row = min(uint(sum.get_multidimensional_index(i)[1]), nb - 1u);
-      const float v = DIG == 3u ? fma(float(high[i]), 65536.0f, float(sum[i])) : float(sum[i]);
-      acc[i] = fma(v, scale * S[row * n_bc + bc], acc[i]);
+      acc[i] = fma(float(sum[i]), scale * S[row * n_bc + bc], acc[i]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -139,7 +133,6 @@ inline void ling_tfq6_split_rows(const device uint* W, const device half* sc, fl
 }
 
 // A dense matrix times split rows: raw FP32 sums, finished by tfq6_split_out_a16. Grid (n / 128, rows / 64).
-template <uint DIG>
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_ling_tfq6_prompt_dense(
     const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
     const device int8_t* D [[buffer(2)]], const device float* S [[buffer(3)]], device float* Y [[buffer(4)]],
@@ -157,19 +150,12 @@ template <uint DIG>
   const ulong plane = ulong(a.rows) * a.k;
   const uint nb = min(64u, a.rows - first);
 #define LING_TFQ6_ROWS(BM) \
-  ling_tfq6_split_rows<BM, DIG>(W, sc, unit, a.rate_x2, d, plane, s, y, a.k, a.n, nb, sg, lane, block)
+  ling_tfq6_split_rows<BM>(W, sc, unit, a.rate_x2, d, plane, s, y, a.k, a.n, nb, sg, lane, block)
   if (nb > 48u) LING_TFQ6_ROWS(64);
   else if (nb > 32u) LING_TFQ6_ROWS(48);
   else LING_TFQ6_ROWS(32);
 #undef LING_TFQ6_ROWS
 }
-
-#define LING_TFQ6_DIGITS(N)                                                                                         \
-  template [[host_name("tf_ling_tfq6_prompt_split" #N)]] [[kernel]] decltype(tf_ling_tfq6_prompt_split<N>)          \
-      tf_ling_tfq6_prompt_split<N>;                                                                                 \
-  template [[host_name("tf_ling_tfq6_prompt_dense" #N)]] [[kernel]] decltype(tf_ling_tfq6_prompt_dense<N>)          \
-      tf_ling_tfq6_prompt_dense<N>;
-LING_TFQ6_DIGITS(2) LING_TFQ6_DIGITS(3)
 
 // 128 outputs of `nb` <= BM rows: FP32 sums of a block's exact FP32 products, scaled and added in block order.
 template <int BM, typename T>
