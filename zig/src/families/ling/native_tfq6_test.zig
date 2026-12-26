@@ -233,3 +233,47 @@ test "Ling TFQ6 experts: mixed rates and padded shapes are refused in the descri
         m.rate_x2 = 5;
     }
 }
+
+test "Ling TFQ6 scratch: a 512-row step's rotations and the routed experts' slices never overlap" {
+    const rows = 512;
+    const hidden = 4096;
+    // KDA's step: q, k, v, f and g read the same rows, q and f through the same signs; then one wide matrix
+    const cap = rows * 4 * hidden * 4;
+    var r: native.Rotations = .{};
+    const key = struct {
+        fn f(su: usize, c: u32) native.Rotations.Key {
+            return .{ .x = 1, .x_off = 0, .signs = 7, .su = su, .c = c, .orig_c = c };
+        }
+    }.f;
+    var ends: [4]usize = undefined;
+    for ([_]usize{ 0, 4096, 8192, 12288 }, &ends, 0..) |su, *end, i| {
+        const slot = r.place(key(su, hidden), rows, cap).?;
+        try t.expect(slot.fresh);
+        try t.expectEqual(i * rows * hidden * 4, slot.at);
+        end.* = slot.at + rows * hidden * 4;
+    }
+    try t.expectEqual(cap, ends[3]);
+    // the same input again shares its slice; other rows, or other signs, do not, and no fifth slice fits
+    try t.expectEqual(native.Rotations.Slot{ .at = 0, .fresh = false }, r.place(key(0, hidden), rows, cap).?);
+    var other = key(0, hidden);
+    other.x_off = 8;
+    try t.expectEqual(@as(?native.Rotations.Slot, null), r.place(other, rows, cap));
+    try t.expectEqual(@as(?native.Rotations.Slot, null), r.place(key(16384, 128), 1, cap));
+    try t.expectEqual(@as(usize, 4), r.n);
+    // a full list refuses even where bytes remain
+    var full: native.Rotations = .{};
+    for (0..native.Rotations.max) |i| try t.expect(full.place(key(i, 128), 1, cap).?.fresh);
+    try t.expectEqual(@as(?native.Rotations.Slot, null), full.place(key(99, 128), 1, cap));
+
+    // the routed experts at Ling-3.3-flash's sizes: each slice ends where the next begins or before, in order
+    const s = native.ExpertScratch.of(rows, 8, hidden, 1280);
+    const sizes = native.ExpertScratch.sizes(rows, 8, hidden, 1280);
+    for (s.at, sizes, 0..) |at, n, i| {
+        try t.expectEqual(@as(usize, 0), at % 256);
+        try t.expect(at + n <= if (i + 1 < s.at.len) s.at[i + 1] else s.bytes);
+    }
+    // 4096 pairs: gate and up inputs are BF16 rows a pair, their products FP32 for both, the down products FP32
+    try t.expectEqual(@as(usize, 4096 * hidden * 2), sizes[4]);
+    try t.expectEqual(@as(usize, 4096 * 1280 * 8), sizes[6]);
+    try t.expectEqual(@as(usize, 4096 * hidden * 4), sizes[8]);
+}

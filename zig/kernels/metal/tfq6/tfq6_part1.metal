@@ -327,6 +327,41 @@ kernel void tfq6_decode_m1_a16_impl(
     }
 }
 
+// ROWS rows of a 128-row block, TILES 16-row tiles a simdgroup sharing input loads; sums run as in the m1 kernel.
+template <uint FIXED_RATE, uint ROWS, uint TILES>
+inline void tfq6_mtp_tiles_a16(
+    const device uint* W_rb, uint tw, uint r2, const device half* sc_row, float unit,
+    const device float* X, uint k, uint n_bc, ushort sg, ushort lane, threadgroup float* sm_out
+) {
+    const uint col8 = (uint(lane) & 1u) * 8u;
+    float acc[TILES][ROWS];
+    TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t) TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) acc[t][m] = 0.0f;
+    for (uint bc = 0u; bc < n_bc; ++bc) {
+        const device uint* blk = W_rb + ulong(bc) * (64ul * ulong(tw));
+        float bacc[TILES][ROWS];
+        TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t) TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) bacc[t][m] = 0.0f;
+        for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
+            char4 w0[TILES], w1[TILES];
+            TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t)
+                tfq6_decode_lane8<FIXED_RATE>(blk + ulong(8u * tc8 + sg * TILES + t) * ulong(tw), r2, lane, w0[t], w1[t]);
+            const uint xoff = bc * 128u + tc8 * 16u + col8;
+            TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) {
+                const device float4* xp = reinterpret_cast<const device float4*>(X + ulong(m) * k + xoff);
+                const float4 x0 = xp[0], x1 = xp[1];
+                TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t) bacc[t][m] = tfq6_fma8_exact(w0[t], w1[t], x0, x1, bacc[t][m]);
+            }
+        }
+        const float fsc = float(sc_row[bc]) * unit;
+        TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t)
+            TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) acc[t][m] = fma(bacc[t][m], fsc, acc[t][m]);
+    }
+    TFQ6_UNROLL for (uint t = 0u; t < TILES; ++t) TFQ6_UNROLL for (uint m = 0u; m < ROWS; ++m) {
+        const float v = acc[t][m] + simd_shuffle_xor(acc[t][m], 1);
+        if ((lane & 1u) == 0u) sm_out[m * 128u + (uint(sg) * TILES + t) * 16u + (uint(lane) >> 1)] = v;
+    }
+}
+
+// Up to 8 rows a threadgroup of 256 threads, or of 128 with two tiles a simdgroup; the sums are the same.
 template <uint FIXED_RATE, typename T_OUT>
 kernel void tfq6_decode_mtp_a16_impl(
     const device uint* W              [[buffer(0)]],
@@ -339,6 +374,7 @@ kernel void tfq6_decode_mtp_a16_impl(
     constant Tfq6Params& P            [[buffer(7)]],
     uint3 gid                         [[threadgroup_position_in_grid]],
     ushort sg                         [[simdgroup_index_in_threadgroup]],
+    ushort n_sg                       [[simdgroups_per_threadgroup]],
     ushort lane                       [[thread_index_in_simdgroup]]
 ) {
     uint rb = gid.x, m0 = gid.y * 8u, e = gid.z;
@@ -358,72 +394,19 @@ kernel void tfq6_decode_mtp_a16_impl(
     const device float* X_e   = X_rot + (ulong(e) * P.rows + m0) * P.k;
     threadgroup float sm_out[8 * 128]; // 4 KiB TG SRAM
 
-    uint row_in_tile = uint(lane) >> 1;
-    uint col8 = (uint(lane) & 1u) * 8u;
-
-    if (nb <= 4u) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        for (uint bc = 0u; bc < n_bc; ++bc) {
-            ulong blk_w = ulong(bc) * (64ul * ulong(tw));
-            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-            #pragma clang loop unroll_count(2)
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
-                char4 w0, w1;
-                tfq6_decode_lane8<FIXED_RATE>(W_rb + blk_w + ulong(8u * tc8 + uint(sg)) * ulong(tw), r2, lane, w0, w1);
-                uint xoff = bc * 128u + tc8 * 16u + col8;
-                { const device float4* xp = reinterpret_cast<const device float4*>(X_e + xoff);
-                  b0 = tfq6_fma8_exact(w0, w1, xp[0], xp[1], b0); }
-                if (nb > 1u) { const device float4* xp = reinterpret_cast<const device float4*>(X_e + ulong(P.k) + xoff);
-                  b1 = tfq6_fma8_exact(w0, w1, xp[0], xp[1], b1); }
-                if (nb > 2u) { const device float4* xp = reinterpret_cast<const device float4*>(X_e + 2ul * ulong(P.k) + xoff);
-                  b2 = tfq6_fma8_exact(w0, w1, xp[0], xp[1], b2); }
-                if (nb > 3u) { const device float4* xp = reinterpret_cast<const device float4*>(X_e + 3ul * ulong(P.k) + xoff);
-                  b3 = tfq6_fma8_exact(w0, w1, xp[0], xp[1], b3); }
-            }
-            float fsc = float(sc_row[bc]) * unit;
-            a0 = fma(b0, fsc, a0);
-            if (nb > 1u) a1 = fma(b1, fsc, a1);
-            if (nb > 2u) a2 = fma(b2, fsc, a2);
-            if (nb > 3u) a3 = fma(b3, fsc, a3);
-        }
-        a0 += simd_shuffle_xor(a0, 1); if ((lane & 1u) == 0u) sm_out[0u * 128u + uint(sg) * 16u + row_in_tile] = a0;
-        if (nb > 1u) { a1 += simd_shuffle_xor(a1, 1); if ((lane & 1u) == 0u) sm_out[1u * 128u + uint(sg) * 16u + row_in_tile] = a1; }
-        if (nb > 2u) { a2 += simd_shuffle_xor(a2, 1); if ((lane & 1u) == 0u) sm_out[2u * 128u + uint(sg) * 16u + row_in_tile] = a2; }
-        if (nb > 3u) { a3 += simd_shuffle_xor(a3, 1); if ((lane & 1u) == 0u) sm_out[3u * 128u + uint(sg) * 16u + row_in_tile] = a3; }
-    } else {
-        float acc[8];
-        TFQ6_UNROLL for (uint m = 0u; m < 8u; ++m) acc[m] = 0.0f;
-        for (uint bc = 0u; bc < n_bc; ++bc) {
-            ulong blk_w = ulong(bc) * (64ul * ulong(tw));
-            float bacc[8];
-            TFQ6_UNROLL for (uint m = 0u; m < 8u; ++m) bacc[m] = 0.0f;
-            for (uint tc8 = 0u; tc8 < 8u; ++tc8) {
-                char4 w0, w1;
-                tfq6_decode_lane8<FIXED_RATE>(W_rb + blk_w + ulong(8u * tc8 + uint(sg)) * ulong(tw), r2, lane, w0, w1);
-                uint xoff = bc * 128u + tc8 * 16u + col8;
-                TFQ6_UNROLL for (uint m = 0u; m < 8u; ++m) {
-                    if (m < nb) {
-                        const device float4* xp = reinterpret_cast<const device float4*>(X_e + ulong(m) * P.k + xoff);
-                        bacc[m] = tfq6_fma8_exact(w0, w1, xp[0], xp[1], bacc[m]);
-                    }
-                }
-            }
-            float fsc = float(sc_row[bc]) * unit;
-            TFQ6_UNROLL for (uint m = 0u; m < 8u; ++m) {
-                if (m < nb) acc[m] = fma(bacc[m], fsc, acc[m]);
-            }
-        }
-        TFQ6_UNROLL for (uint m = 0u; m < 8u; ++m) {
-            if (m < nb) {
-                float v = acc[m] + simd_shuffle_xor(acc[m], 1);
-                if ((lane & 1u) == 0u) sm_out[m * 128u + uint(sg) * 16u + row_in_tile] = v;
-            }
-        }
-    }
+    // the row count is a constant of each arm: a test in the inner loop costs more than the products
+#define TFQ6_MTP_ARM(R, TILES) \
+    case R: tfq6_mtp_tiles_a16<FIXED_RATE, R, TILES>(W_rb, tw, r2, sc_row, unit, X_e, P.k, n_bc, sg, lane, sm_out); break;
+#define TFQ6_MTP_ROWS(TILES) switch (nb) { \
+    TFQ6_MTP_ARM(1u, TILES) TFQ6_MTP_ARM(2u, TILES) TFQ6_MTP_ARM(3u, TILES) TFQ6_MTP_ARM(4u, TILES) \
+    TFQ6_MTP_ARM(5u, TILES) TFQ6_MTP_ARM(6u, TILES) TFQ6_MTP_ARM(7u, TILES) TFQ6_MTP_ARM(8u, TILES) }
+    if (n_sg == 4u) TFQ6_MTP_ROWS(2u) else TFQ6_MTP_ROWS(1u)
+#undef TFQ6_MTP_ARM
+#undef TFQ6_MTP_ROWS
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (uint(sg) < nb) {
-        const threadgroup float* ys = sm_out + uint(sg) * 128u;
+    for (uint m = sg; m < nb; m += n_sg) {
+        const threadgroup float* ys = sm_out + m * 128u;
         float4 v = float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
         tfq6_fwht128_simd4(v, lane);
         uint r0 = rb * 128u;
@@ -431,7 +414,7 @@ kernel void tfq6_decode_mtp_a16_impl(
             const device half* svp = sv + ulong(e) * P.n + P.row_off + r0;
             v *= float4(float(svp[lane]), float(svp[lane + 32u]), float(svp[lane + 64u]), float(svp[lane + 96u]));
         }
-        tfq6_store4_padded(OUT + (ulong(e) * P.rows + m0 + uint(sg)) * P.ldo, r0, P.orig_n, lane, v, P.add_res);
+        tfq6_store4_padded(OUT + (ulong(e) * P.rows + m0 + m) * P.ldo, r0, P.orig_n, lane, v, P.add_res);
     }
 }
 

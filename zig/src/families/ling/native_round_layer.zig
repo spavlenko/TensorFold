@@ -9,19 +9,85 @@ const State = @import("native_state.zig").State;
 const Scratch = @import("native_scratch.zig").Scratch;
 const DenseWeights = @import("native_graph.zig").DenseWeights;
 const tfq6_kernels = @import("native_kernels_tfq6.zig");
+const tfq6 = @import("native_tfq6.zig");
 const Ref = kernels.Ref;
 
-/// One TFQ6 product: rotate, then decode. Every product shares `rot`, so each ends with a barrier of its own.
-fn tfq6ProjRows(g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, in: Ref, w: *const Linear.Tfq6, out: Ref, rows_n: u32, x_stride: u32, y_stride: u32) void {
-    const p = &g.tfq6_pipes.?;
-    var row0: usize = 0;
-    for (w.parts[0..w.n]) |*m| {
-        p.rotateInput(e, m, in, sc.ref("rot"), rows_n, x_stride);
-        e.barrier();
-        p.decode(e, m, sc.ref("rot"), out.at(row0 * 2), rows_n, y_stride);
-        e.barrier();
-        row0 += m.at.orig_r;
+/// One matrix product of a step: `K` inputs and `N` outputs a row, rows that far apart in `x` and `y`.
+pub const Proj = struct { x: Ref, w: Linear, y: Ref, K: u32, N: u32, f32_out: bool = false };
+
+fn rotation(p: *const Proj, m: *const tfq6.Matrix) tfq6.Rotations.Key {
+    const signs = if (m.at.su != null) @intFromPtr(m.buf.id) else 0;
+    return .{ .x = @intFromPtr(p.x.buf.id), .x_off = p.x.off, .signs = signs, .su = m.at.su, .c = m.at.c, .orig_c = m.at.orig_c };
+}
+
+/// A step's independent products. TFQ6: rotate into slices of `rot`, barrier, decode side by side, barrier.
+pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, rows_n: u32, products: []const Proj) void {
+    const rot = sc.ref("rot");
+    const cap = rot.buf.length();
+    var from: usize = 0;
+    while (from < products.len) {
+        var slices: tfq6.Rotations = .{};
+        var groups: u32 = 0;
+        var to = from;
+        fit: while (to < products.len) : (to += 1) {
+            const p = &products[to];
+            if (p.w != .tfq6) continue;
+            for (p.w.tfq6.parts[0..p.w.tfq6.n]) |*m| {
+                const slot = slices.place(rotation(p, m), rows_n, cap) orelse break :fit;
+                if (slot.fresh) g.tfq6_pipes.?.rotateInput(e, m, p.x, rot.at(slot.at), rows_n, p.K);
+                groups += m.at.r / 128;
+            }
+        }
+        // the scratch holds any one product (rotCols), so a step is cut only between products
+        if (to == from) @panic("ling: the TFQ6 rotation scratch is smaller than one product");
+        if (slices.n > 0) e.barrier();
+        // a few rows sharing a launch of a small step leave cores idle: each row gets its own, with the same sums
+        const each: u32 = if (rows_n <= 16 and groups <= 128) 1 else rows_n;
+        for (products[from..to]) |*p| switch (p.w) {
+            .bf16 => linearProjRows(k, g, sc, e, p.x, p.w, p.y, rows_n, p.K, p.N, p.K, p.N, p.f32_out),
+            .tfq6 => |*t| {
+                // the loader keeps FP32-output matrices (the router) out of TFQ6
+                std.debug.assert(!p.f32_out);
+                var col: usize = 0;
+                for (t.parts[0..t.n]) |*m| {
+                    const x = rot.at(slices.place(rotation(p, m), rows_n, cap).?.at);
+                    var r: usize = 0;
+                    while (r < rows_n) : (r += each) g.tfq6_pipes.?.decode(e, m, x.at(r * m.at.c * 4), p.y.at((r * p.N + col) * 2), each, p.N);
+                    col += m.at.orig_r;
+                }
+            },
+        };
+        if (slices.n > 0) e.barrier();
+        from = to;
     }
+}
+
+fn cols(list: []const ?Linear) u32 {
+    var n: u32 = 0;
+    for (list) |w| if (w != null and w.? == .tfq6) for (w.?.tfq6.parts[0..w.?.tfq6.n]) |m| {
+        n += m.at.c;
+    };
+    return n;
+}
+
+fn layerRotCols(w: *const Layer) u32 {
+    const attn = switch (w.attn) {
+        .kda => |a| cols(&.{ a.qkv, a.f, a.b, a.g }),
+        .mla => |a| cols(&.{ a.qa orelse a.qb, a.kva, a.g }),
+    };
+    const mlp: ?DenseWeights = switch (w.mlp) {
+        .dense => |d| d,
+        .moe => |m| m.shared,
+    };
+    return @max(attn, if (mlp) |d| cols(&.{ d.gate, d.up }) else 0);
+}
+
+/// FP32 values a row that the widest step of `project` rotates: sizes the `rot` scratch.
+pub fn rotCols(g: *const Graph) u32 {
+    var most: u32 = g.tfq6.dense.rot_cols;
+    for (g.layers) |*w| most = @max(most, layerRotCols(w));
+    if (g.mtp) |*m| most = @max(most, layerRotCols(&m.layer));
+    return most;
 }
 
 /// The fused BF16 gate/up kernel reads both matrices as BF16 buffers.
@@ -31,9 +97,9 @@ fn bothBf16(d: DenseWeights) bool {
 
 pub fn linearProjRows(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, in: Ref, w: Linear, out: Ref, rows_n: u32, K: u32, N: u32, x_stride: u32, y_stride: u32, f32_out: bool) void {
     if (w == .tfq6) {
-        // the loader keeps FP32-output matrices (the router) out of TFQ6
-        std.debug.assert(!f32_out);
-        return tfq6ProjRows(g, sc, e, in, &w.tfq6, out, rows_n, x_stride, y_stride);
+        // every caller's rows sit K and N apart, as `project` takes them
+        std.debug.assert(x_stride == K and y_stride == N);
+        return project(k, g, sc, e, rows_n, &.{.{ .x = in, .w = w, .y = out, .K = K, .N = N, .f32_out = f32_out }});
     }
     if (rows_n <= 16 and (K & 255) == 0 and g.row_major_bf16) {
         k.bf16RowProj(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldx = x_stride, .ldy = y_stride, .col_off = 0 });
@@ -96,9 +162,8 @@ fn encodeMlaAttention(k: *const kernels.Kernels, g: *const Graph, sc: *const Scr
     } else undefined;
 
     if (c.q_lora > 0) {
-        linearProjRows(k, g, sc, e, xin, a.qa.?, sc.ref("qa"), rows_n, H, c.q_lora, H, c.q_lora, false);
-        linearProjRows(k, g, sc, e, xin, a.kva, sc.ref("kv"), rows_n, H, kv_w, H, kv_w, false);
-        if (a.g) |gp| linearProjRows(k, g, sc, e, xin, gp, sc.ref("mgate"), rows_n, H, c.mla_heads, H, c.mla_heads, false);
+        const first = [3]Proj{ .{ .x = xin, .w = a.qa.?, .y = sc.ref("qa"), .K = H, .N = c.q_lora }, .{ .x = xin, .w = a.kva, .y = sc.ref("kv"), .K = H, .N = kv_w }, .{ .x = xin, .w = a.g orelse a.kva, .y = sc.ref("mgate"), .K = H, .N = c.mla_heads } };
+        project(k, g, sc, e, rows_n, first[0..if (a.g != null) 3 else 2]);
         if (has_idx) {
             const idx = &a.indexer.?;
             linearProjRows(k, g, sc, e, xin, idx.wk, sc.ref("csa_wk"), rows_n, H, c.index_head_dim, H, c.index_head_dim, false);
@@ -122,9 +187,8 @@ fn encodeMlaAttention(k: *const kernels.Kernels, g: *const Graph, sc: *const Scr
         }
         e.barrier();
     } else {
-        linearProjRows(k, g, sc, e, xin, a.qb, sc.ref("q"), rows_n, H, qw, H, qw, false);
-        linearProjRows(k, g, sc, e, xin, a.kva, sc.ref("kv"), rows_n, H, kv_w, H, kv_w, false);
-        if (a.g) |gp| linearProjRows(k, g, sc, e, xin, gp, sc.ref("mgate"), rows_n, H, c.mla_heads, H, c.mla_heads, false);
+        const first = [3]Proj{ .{ .x = xin, .w = a.qb, .y = sc.ref("q"), .K = H, .N = qw }, .{ .x = xin, .w = a.kva, .y = sc.ref("kv"), .K = H, .N = kv_w }, .{ .x = xin, .w = a.g orelse a.kva, .y = sc.ref("mgate"), .K = H, .N = c.mla_heads } };
+        project(k, g, sc, e, rows_n, first[0..if (a.g != null) 3 else 2]);
         if (has_idx) {
             const idx = &a.indexer.?;
             linearProjRows(k, g, sc, e, xin, idx.wk, sc.ref("csa_wk"), rows_n, H, c.index_head_dim, H, c.index_head_dim, false);
@@ -246,10 +310,12 @@ pub fn encodeLayerPreMoe(k: *const kernels.Kernels, g: *const Graph, sc: *const 
     switch (w.attn) {
         .kda => |*a| {
             const W = c.kda_heads * c.kda_dim;
-            linearProjRows(k, g, sc, e, xin, a.qkv, sc.ref("proj"), rows_n, H, 3 * W, H, 3 * W, false);
-            linearProjRows(k, g, sc, e, xin, a.f, sc.ref("f"), rows_n, H, W, H, W, false);
-            linearProjRows(k, g, sc, e, xin, a.b, sc.ref("braw"), rows_n, H, c.kda_heads, H, c.kda_heads, false);
-            linearProjRows(k, g, sc, e, xin, a.g, sc.ref("g2"), rows_n, H, W, H, W, false);
+            project(k, g, sc, e, rows_n, &.{
+                .{ .x = xin, .w = a.qkv, .y = sc.ref("proj"), .K = H, .N = 3 * W },
+                .{ .x = xin, .w = a.f, .y = sc.ref("f"), .K = H, .N = W },
+                .{ .x = xin, .w = a.b, .y = sc.ref("braw"), .K = H, .N = c.kda_heads },
+                .{ .x = xin, .w = a.g, .y = sc.ref("g2"), .K = H, .N = W },
+            });
             e.barrier();
             const kda_a = kernels.KdaArgs{ .heads = c.kda_heads, .head0 = 0, .proj_stride = 3 * W, .gate_stride = W, .out_stride = W, .log_rows = st.limits.log_rows, .lower_bound = c.lower_bound, .eps = c.eps };
             if (sc.kda_fast_prefill) {
@@ -280,8 +346,7 @@ pub fn encodeLayerPreMoe(k: *const kernels.Kernels, g: *const Graph, sc: *const 
             if (fused_sh) {
                 k.bf16NaxGuSwiglu(e, xin, .{ .buf = sh.gate.bf16 }, .{ .buf = sh.up.bf16 }, sc.ref("dact"), .{ .rows = rows_n, .n = c.shared_inter, .k = H, .ldy = c.shared_inter, .limit = lim.shared });
             } else {
-                linearProjRows(k, g, sc, e, xin, sh.gate, sc.ref("dgate"), rows_n, H, c.shared_inter, H, c.shared_inter, false);
-                linearProjRows(k, g, sc, e, xin, sh.up, sc.ref("dup"), rows_n, H, c.shared_inter, H, c.shared_inter, false);
+                project(k, g, sc, e, rows_n, &.{ .{ .x = xin, .w = sh.gate, .y = sc.ref("dgate"), .K = H, .N = c.shared_inter }, .{ .x = xin, .w = sh.up, .y = sc.ref("dup"), .K = H, .N = c.shared_inter } });
             }
         }
         e.barrier();
@@ -305,8 +370,7 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
                 k.bf16NaxGuSwiglu(e, xin, .{ .buf = d.gate.bf16 }, .{ .buf = d.up.bf16 }, sc.ref("dact"), .{ .rows = rows_n, .n = c.dense_inter, .k = H, .ldy = c.dense_inter, .limit = lim.dense });
                 e.barrier();
             } else {
-                linearProjRows(k, g, sc, e, xin, d.gate, sc.ref("dgate"), rows_n, H, c.dense_inter, H, c.dense_inter, false);
-                linearProjRows(k, g, sc, e, xin, d.up, sc.ref("dup"), rows_n, H, c.dense_inter, H, c.dense_inter, false);
+                project(k, g, sc, e, rows_n, &.{ .{ .x = xin, .w = d.gate, .y = sc.ref("dgate"), .K = H, .N = c.dense_inter }, .{ .x = xin, .w = d.up, .y = sc.ref("dup"), .K = H, .N = c.dense_inter } });
                 e.barrier();
                 k.swigluOp(e, sc.ref("dgate"), sc.ref("dup"), sc.ref("dact"), rows_n * c.dense_inter, lim.dense);
                 e.barrier();
