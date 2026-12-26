@@ -8,6 +8,7 @@ const Linear = @import("native_graph.zig").Linear;
 const State = @import("native_state.zig").State;
 const Scratch = @import("native_scratch.zig").Scratch;
 const DenseWeights = @import("native_graph.zig").DenseWeights;
+const MoeWeights = @import("native_graph.zig").MoeWeights;
 const tfq6_kernels = @import("native_kernels_tfq6.zig");
 const tfq6 = @import("native_tfq6.zig");
 const Ref = kernels.Ref;
@@ -373,6 +374,17 @@ pub fn encodeLayerPreMoe(k: *const kernels.Kernels, g: *const Graph, sc: *const 
     }
 }
 
+/// The shared experts' last product, when a window can run it beside the routed experts.
+fn sharedBeside(m: *const MoeWeights, sc: *const Scratch, rows_n: u32) ?tfq6_kernels.Beside {
+    const sh = m.shared orelse return null;
+    if (m.routed != .tfq6 or sh.down != .tfq6 or sh.down.tfq6.n != 1) return null;
+    const w = &sh.down.tfq6.parts[0];
+    const rot = sc.ref("rot");
+    const inputs: tfq6.Rotations = .{ .keys = @splat(.{ .x = 0, .x_off = 0, .signs = 0, .su = null, .c = w.at.c, .orig_c = w.at.orig_c }), .n = 1, .used = @as(usize, rows_n) * w.at.c * 4 };
+    if (!inputs.splits(rows_n, w.at.r, rot.buf.length())) return null;
+    return .{ .m = w, .x = sc.ref("dact"), .rot = rot, .out = sc.ref("sh") };
+}
+
 pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, li: u32, w: *const Layer, rows_n: u32) void {
     const c = &g.c;
     const H = c.hidden;
@@ -395,10 +407,11 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
             e.barrier();
         },
         .moe => |*m| {
-            if (m.shared) |sh| {
+            const beside = sharedBeside(m, sc, rows_n);
+            if (m.shared) |sh| if (beside == null) {
                 linearProjRows(k, g, sc, e, sc.ref("dact"), sh.down, sc.ref("sh"), rows_n, c.shared_inter, H, c.shared_inter, H, false);
                 e.barrier();
-            }
+            };
             switch (m.routed) {
                 .bf16 => |bf| {
                     e.useResource(bf.slab, mtl.ResourceUsage.read);
@@ -414,7 +427,7 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
                 },
                 .tfq6 => |*x| {
                     const call: tfq6_kernels.Call = .{ .rows = rows_n, .hidden = H, .inter = c.moe_inter, .experts = c.experts, .topk = c.topk, .limit = lim.routed, .shared = m.shared != null };
-                    tfq6_kernels.experts(&g.tfq6_pipes.?, e, x, xin, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), sc.tfq6ScratchRows(c, rows_n), call);
+                    tfq6_kernels.experts(&g.tfq6_pipes.?, e, x, xin, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), beside, sc.ref("delta"), sc.tfq6ScratchRows(c, rows_n), call);
                 },
                 .fp8 => |fp8| {
                     k.fp8Moe(e, xin, fp8.slab, .{ .buf = fp8.desc }, sc.ref("tids"), sc.ref("tw"), sc.ref("bf16_act"), sc.ref("sh"), sc.ref("delta"), sc.fp8ScratchRows(c, rows_n), .{
