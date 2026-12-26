@@ -57,6 +57,7 @@ inline float3 tfq6_dispatch_m23(
     ushort lane
 ) {
     switch (r2) {
+        case 5u:  return tfq6_dot_m23_t<5u> (words, scales, w_off, sc_off, rb, tr8, n_bc, bc0, bc1, X0, X1, X2, n_tok, lane);
         case 7u:  return tfq6_dot_m23_t<7u> (words, scales, w_off, sc_off, rb, tr8, n_bc, bc0, bc1, X0, X1, X2, n_tok, lane);
         case 8u:  return tfq6_dot_m23_t<8u> (words, scales, w_off, sc_off, rb, tr8, n_bc, bc0, bc1, X0, X1, X2, n_tok, lane);
         case 9u:  return tfq6_dot_m23_t<9u> (words, scales, w_off, sc_off, rb, tr8, n_bc, bc0, bc1, X0, X1, X2, n_tok, lane);
