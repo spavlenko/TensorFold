@@ -11,6 +11,8 @@ pub const mla_nax_decode = @embedFile("ling/mla_nax_decode.metal");
 pub const mla_nax_proj = @embedFile("ling/mla_nax_proj.metal");
 pub const kda_chunk_nax = @embedFile("ling/kda_chunk_nax.metal");
 pub const csa_indexer = @embedFile("ling/csa_indexer.metal");
+/// The sparse attention of prompt rounds on the tensor units; Metal 4 only.
+pub const csa_nax = csa_indexer ++ "\n" ++ @embedFile("ling/csa_nax.metal");
 pub const moe_fp8_nax = @embedFile("ling/moe_fp8_nax.metal");
 pub const ling_kda = @embedFile("ling/kda.metal");
 pub const dspark = @embedFile("ling/dspark.metal");

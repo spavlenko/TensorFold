@@ -71,6 +71,7 @@ pub const Kernels = struct {
     csa_score: mtl.Pipeline,
     csa_topk: mtl.Pipeline,
     mla_sparse_attend: mtl.Pipeline,
+    mla_sparse_nax: ?mtl.Pipeline = null,
     fp8_moe_gu: mtl.Pipeline,
     fp8_moe_down: mtl.Pipeline,
     add_bf16: mtl.Pipeline,
@@ -533,10 +534,12 @@ pub const Kernels = struct {
 
     pub fn mlaSparseAttend(k: *const Kernels, e: mtl.ComputeEncoder, q: Ref, qlat: Ref, mrows: Ref, top_blocks: Ref, top_counts: Ref, olat: Ref, a: CsaArgs) void {
         if (a.rows == 0 or a.heads == 0) return;
-        e.setPipeline(k.mla_sparse_attend);
+        // the tensor units win from 64 rows, measured on an M5 Ultra; shorter rounds and windows keep their sums
+        const nax = if (a.rows >= 64 and a.heads == 64) k.mla_sparse_nax else null;
+        e.setPipeline(nax orelse k.mla_sparse_attend);
         bind(e, .{ q, qlat, mrows, top_blocks, top_counts, olat });
         e.setValue(a, 6);
-        e.dispatchGroups(mtl.Size.of((a.heads + 7) / 8, a.rows, 1), mtl.Size.of(256, 1, 1));
+        e.dispatchGroups(mtl.Size.of(if (nax != null) 1 else (a.heads + 7) / 8, a.rows, 1), mtl.Size.of(256, 1, 1));
     }
 
     pub fn addBf16(k: *const Kernels, e: mtl.ComputeEncoder, dst: Ref, src: Ref, count: u32) void {

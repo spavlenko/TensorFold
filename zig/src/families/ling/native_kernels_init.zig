@@ -147,6 +147,7 @@ pub fn initKernels(comptime Kernels: type, a: std.mem.Allocator, device: mtl.Dev
     k.mla_nax = null;
     k.mla_qpack_nax = null;
     k.mla_nax_v2 = null;
+    k.mla_sparse_nax = null;
     k.mla_decode_nax = null;
     k.mla_qpack_dec = null;
     k.mla_decode_nax_v2 = null;
@@ -168,6 +169,10 @@ pub fn initKernels(comptime Kernels: type, a: std.mem.Allocator, device: mtl.Dev
             k.mla_nax = mtl.Pipeline.initOptional(device, lib_mp, "tf_ling_mla_attend_nax", false) catch null;
             k.mla_qpack_nax = mtl.Pipeline.initOptional(device, lib_mp, "tf_ling_mla_qpack_nax", false) catch null;
             k.mla_nax_v2 = mtl.Pipeline.initOptional(device, lib_mp, "tf_ling_mla_attend_nax_v2", false) catch null;
+        } else |_| {}
+        if (mtl.Library.fromSourceNoLog(device, sources.csa_nax, mtl.CompileOptions.mlx())) |lib_cn| {
+            defer lib_cn.deinit();
+            k.mla_sparse_nax = mtl.Pipeline.initOptional(device, lib_cn, "tf_ling_mla_sparse_attend_nax", false) catch null;
         } else |_| {}
         if (mtl.Library.fromSourceNoLog(device, sources.mla_nax_decode, mtl.CompileOptions.mlx())) |lib_md| {
             defer lib_md.deinit();
@@ -207,6 +212,7 @@ pub fn deinitKernels(k: anytype) void {
     if (k.mla_qpack_dec) |*p| p.deinit();
     if (k.mla_decode_nax) |*p| p.deinit();
     if (k.mla_nax_v2) |*p| p.deinit();
+    if (k.mla_sparse_nax) |*p| p.deinit();
     if (k.mla_qpack_nax) |*p| p.deinit();
     if (k.mla_nax) |*p| p.deinit();
     if (k.bf16_nax) |*b| b.deinit();
