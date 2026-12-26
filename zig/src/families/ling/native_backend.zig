@@ -52,6 +52,12 @@ pub fn configuredPrefillRows() u32 {
     return gpu_rows;
 }
 
+/// Prompt rows a round for a TFQ6 pack.
+pub const tfq6_rows: u32 = @import("tfq6_pack.zig").prefill_rows;
+
+/// A TFQ6 pack's mapped files go over several residency sets: one holding most of RAM stalls at submit (#5556).
+const Tfq6Resident = mtl.resident.Parts(mtl.ResidencySet, mtl.Buffer);
+
 pub const Metal = struct {
     a: std.mem.Allocator,
     graph: *Graph,
@@ -81,7 +87,8 @@ pub const Metal = struct {
     keepalive_queue: mtl.Queue,
     keepalive_buf: mtl.Buffer,
     resident: mtl.ResidencySet,
-    keepalive_sets: [3]mtl.ResidencySet = undefined,
+    tfq6_resident: Tfq6Resident = .{},
+    keepalive_sets: [3 + Tfq6Resident.max]mtl.ResidencySet = undefined,
     keepalive_count: usize = 0,
     step_ev: mtl.Event,
     step_tick: u64 = 0,
@@ -103,11 +110,12 @@ pub const Metal = struct {
         const use_mtp = eff_mtp > 0;
         var state = try State.init(a, device, c, .{ .slots = streams, .log_rows = window, .max_ctx = capacity, .has_mtp = use_mtp });
         errdefer state.deinit();
-        const eff_batch: u32 = std.math.clamp(batch_rows, 32, max_gpu_rows);
+        // a TFQ6 pack's routed scratch grows with rows x topk: its rounds are capped at tfq6_rows
+        const eff_batch: u32 = std.math.clamp(if (graph.hasTfq6()) @min(batch_rows, tfq6_rows) else batch_rows, 32, max_gpu_rows);
         const logits_rows: u32 = if (full_logits) eff_batch else @max(streams * window, 32);
         const partial_rows: u32 = if (k.mla_nax_v2 != null or k.mla_nax != null) logits_rows else eff_batch;
         const need_part: bool = !(graph.row_major_bf16 and k.bf16_nax != null);
-        var scratch = try round.Scratch.initOpts(device, &c, eff_batch, logits_rows, partial_rows, need_part);
+        var scratch = try round.Scratch.initOpts(device, &c, eff_batch, logits_rows, partial_rows, need_part, .{ .rot_cols = graph.tfq6RotCols(), .routed = graph.tfq6.experts.items.len > 0 });
         errdefer scratch.deinit();
         scratch.yarn_factor = yarn_factor;
         scratch.trained_ctx = c.max_position_embeddings;
@@ -144,6 +152,23 @@ pub const Metal = struct {
         resident.commit();
         resident.requestResidency();
         queue.addResidencySet(resident);
+        var tfq6_resident: Tfq6Resident = .{};
+        errdefer {
+            for (tfq6_resident.used()) |set| queue.removeResidencySet(set);
+            tfq6_resident.deinit();
+        }
+        buffers.clearRetainingCapacity();
+        try graph.tfq6.buffers(&buffers, a);
+        if (buffers.items.len > 0) {
+            const parts = Tfq6Resident.countFor(buffers.items, mtl.ResidencySet.totalRam());
+            while (tfq6_resident.n < parts) : (tfq6_resident.n += 1) tfq6_resident.sets[tfq6_resident.n] = try device.residencySet(buffers.items.len);
+            for (buffers.items) |b| _ = tfq6_resident.add(b);
+            tfq6_resident.commit();
+            for (tfq6_resident.used()) |set| {
+                set.requestResidency();
+                queue.addResidencySet(set);
+            }
+        }
         const step_ev = try device.event();
         errdefer step_ev.deinit();
 
@@ -167,10 +192,12 @@ pub const Metal = struct {
             .keepalive_buf = keepalive_buf,
             .values = values,
             .resident = resident,
+            .tfq6_resident = tfq6_resident,
             .step_ev = step_ev,
         };
         m.keepalive_sets[0] = resident;
         m.keepalive_count = 1;
+        for (m.tfq6_resident.used()) |set| m.addKeepaliveSet(set);
         return m;
     }
 
@@ -206,8 +233,10 @@ pub const Metal = struct {
         }
         m.step_ev.deinit();
         m.queue.removeResidencySet(m.resident);
+        for (m.tfq6_resident.used()) |set| m.queue.removeResidencySet(set);
         m.keepalive_queue.deinit();
         m.resident.deinit();
+        m.tfq6_resident.deinit();
         m.keepalive_buf.deinit();
         m.mtp_hping.deinit();
         m.mtp_hbuf.deinit();
@@ -229,7 +258,8 @@ pub const Metal = struct {
             .hidden_rows = true,
             .batch_rows = m.batch_rows,
             .max_streams = @intCast(m.slots.len),
-            .streams_exact = true,
+            // #11921 declares this for BF16 and FP8; nothing shows it on a device for a TFQ6 pack yet
+            .streams_exact = !m.graph.hasTfq6(),
             .copy_drafts = true,
             .mtp = use_mtp,
             .speculate = use_mtp,

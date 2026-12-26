@@ -1,4 +1,4 @@
-//! Per-layer KDA, MLA (+ Ling-3.3 CSA indexer), Dense, and lossless BF16/FP8 MoE encoders.
+//! Per-layer KDA, MLA (+ Ling-3.3 CSA indexer), Dense, and lossless BF16/FP8 and TFQ6 MoE encoders.
 const std = @import("std");
 const mtl = @import("metal");
 const kernels = @import("native_kernels.zig");
@@ -7,9 +7,34 @@ const Layer = @import("native_graph.zig").Layer;
 const Linear = @import("native_graph.zig").Linear;
 const State = @import("native_state.zig").State;
 const Scratch = @import("native_scratch.zig").Scratch;
+const DenseWeights = @import("native_graph.zig").DenseWeights;
+const tfq6_kernels = @import("native_kernels_tfq6.zig");
 const Ref = kernels.Ref;
 
+/// One TFQ6 product: rotate, then decode. Every product shares `rot`, so each ends with a barrier of its own.
+fn tfq6ProjRows(g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, in: Ref, w: *const Linear.Tfq6, out: Ref, rows_n: u32, x_stride: u32, y_stride: u32) void {
+    const p = &g.tfq6_pipes.?;
+    var row0: usize = 0;
+    for (w.parts[0..w.n]) |*m| {
+        p.rotateInput(e, m, in, sc.ref("rot"), rows_n, x_stride);
+        e.barrier();
+        p.decode(e, m, sc.ref("rot"), out.at(row0 * 2), rows_n, y_stride);
+        e.barrier();
+        row0 += m.at.orig_r;
+    }
+}
+
+/// The fused BF16 gate/up kernel reads both matrices as BF16 buffers.
+fn bothBf16(d: DenseWeights) bool {
+    return d.gate == .bf16 and d.up == .bf16;
+}
+
 pub fn linearProjRows(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e: mtl.ComputeEncoder, in: Ref, w: Linear, out: Ref, rows_n: u32, K: u32, N: u32, x_stride: u32, y_stride: u32, f32_out: bool) void {
+    if (w == .tfq6) {
+        // the loader keeps FP32-output matrices (the router) out of TFQ6
+        std.debug.assert(!f32_out);
+        return tfq6ProjRows(g, sc, e, in, &w.tfq6, out, rows_n, x_stride, y_stride);
+    }
     if (rows_n <= 16 and (K & 255) == 0 and g.row_major_bf16) {
         k.bf16RowProj(e, in, .{ .buf = w.bf16 }, out, f32_out, .{ .rows = rows_n, .n = N, .k = K, .ldx = x_stride, .ldy = y_stride, .col_off = 0 });
         return;
@@ -249,7 +274,7 @@ pub fn encodeLayerPreMoe(k: *const kernels.Kernels, g: *const Graph, sc: *const 
     if (w.mlp == .moe) {
         const m = &w.mlp.moe;
         const lim = c.layerLimits(li);
-        const fused_sh = g.row_major_bf16 and k.bf16_nax != null and rows_n > 16 and m.shared != null;
+        const fused_sh = g.row_major_bf16 and k.bf16_nax != null and rows_n > 16 and m.shared != null and bothBf16(m.shared.?);
         linearProjRows(k, g, sc, e, xin, m.router, sc.ref("rlogits"), rows_n, H, c.experts, H, c.experts, true);
         if (m.shared) |sh| {
             if (fused_sh) {
@@ -276,7 +301,7 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
 
     switch (w.mlp) {
         .dense => |*d| {
-            if (nax_gu_ok) {
+            if (nax_gu_ok and bothBf16(d.*)) {
                 k.bf16NaxGuSwiglu(e, xin, .{ .buf = d.gate.bf16 }, .{ .buf = d.up.bf16 }, sc.ref("dact"), .{ .rows = rows_n, .n = c.dense_inter, .k = H, .ldy = c.dense_inter, .limit = lim.dense });
                 e.barrier();
             } else {
@@ -306,6 +331,10 @@ pub fn encodeLayerLocalMoe(k: *const kernels.Kernels, g: *const Graph, sc: *cons
                         .has_shared = @intFromBool(m.shared != null),
                         .limit = lim.routed,
                     });
+                },
+                .tfq6 => |*x| {
+                    const call: tfq6_kernels.Call = .{ .rows = rows_n, .hidden = H, .inter = c.moe_inter, .experts = c.experts, .topk = c.topk, .limit = lim.routed, .shared = m.shared != null };
+                    tfq6_kernels.experts(&g.tfq6_pipes.?, e, x, xin, sc.ref("tids"), sc.ref("tw"), sc.ref("sh"), sc.ref("delta"), sc.tfq6ScratchRows(c, rows_n), call);
                 },
                 .fp8 => |fp8| {
                     k.fp8Moe(e, xin, fp8.slab, .{ .buf = fp8.desc }, sc.ref("tids"), sc.ref("tw"), sc.ref("bf16_act"), sc.ref("sh"), sc.ref("delta"), sc.fp8ScratchRows(c, rows_n), .{
