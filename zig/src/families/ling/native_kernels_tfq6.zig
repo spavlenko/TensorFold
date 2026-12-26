@@ -138,10 +138,6 @@ pub const Pipes = struct {
     }
 };
 
-fn aligned(v: usize) usize {
-    return std.mem.alignForward(usize, v, 256);
-}
-
 /// The routed experts' working memory inside one buffer.
 pub const Scratch = struct {
     slots: Ref,
@@ -155,23 +151,14 @@ pub const Scratch = struct {
     down: Ref,
     out: Ref,
 
-    pub fn sizes(rows: usize, topk: usize, hidden: usize, inter: usize) [10]usize {
-        const n = rows * topk;
-        return .{ n * 12, 4, n * 4, n * 4, n * hidden * 2, n * hidden * 2, n * inter * 8, n * inter * 2, n * hidden * 4, n * hidden * 2 };
-    }
-
     pub fn bytes(rows: usize, topk: usize, hidden: usize, inter: usize) usize {
-        var total: usize = 0;
-        for (sizes(rows, topk, hidden, inter)) |n| total += aligned(n);
-        return total;
+        return native.ExpertScratch.of(rows, topk, hidden, inter).bytes;
     }
 
     pub fn of(buf: mtl.Buffer, rows: usize, topk: usize, hidden: usize, inter: usize) Scratch {
-        var at: usize = 0;
         var s: Scratch = undefined;
-        inline for (.{ "slots", "nslots", "pairs", "where", "x_gate", "x_up", "gate_up", "act", "down", "out" }, sizes(rows, topk, hidden, inter)) |f, n| {
+        inline for (comptime std.meta.fieldNames(Scratch), native.ExpertScratch.of(rows, topk, hidden, inter).at) |f, at| {
             @field(s, f) = .{ .buf = buf, .off = at };
-            at += aligned(n);
         }
         return s;
     }

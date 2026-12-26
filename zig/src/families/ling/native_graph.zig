@@ -329,11 +329,6 @@ pub const Graph = struct {
         };
     }
 
-    /// The widest padded input of a TFQ6 matrix, zero without one: sizes the rotation scratch.
-    pub fn tfq6RotCols(g: *const Graph) u32 {
-        return g.tfq6.dense.rot_cols;
-    }
-
     pub fn hasTfq6(g: *const Graph) bool {
         return g.tfq6_pipes != null;
     }

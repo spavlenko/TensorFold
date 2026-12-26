@@ -202,6 +202,51 @@ pub fn loadExperts(a: A, io: std.Io, device: mtl.Device, dir: []const u8, c: *co
     return .{ .file = file, .buf = shard, .desc = desc, .weights = @intCast(h.off_weights), .scales = @intCast(h.off_scales), .signs = @intCast(h.off_su_sv) };
 }
 
+/// A step's rotated inputs in the rotation scratch: each distinct one gets a slice of its own, FP32 rows.
+pub const Rotations = struct {
+    pub const max = 8;
+    /// Two products share a rotation when they read the same rows through the same signs and padded width.
+    pub const Key = struct { x: usize, x_off: usize, signs: usize, su: ?usize, c: u32, orig_c: u32 };
+    pub const Slot = struct { at: usize, fresh: bool };
+
+    keys: [max]Key = undefined,
+    at: [max]usize = undefined,
+    n: usize = 0,
+    used: usize = 0,
+
+    /// `key`'s slice in a scratch of `cap` bytes, `fresh` when nothing rotated it yet; null when it does not fit.
+    pub fn place(r: *Rotations, key: Key, rows: usize, cap: usize) ?Slot {
+        for (r.keys[0..r.n], r.at[0..r.n]) |k, at| if (std.meta.eql(k, key)) return .{ .at = at, .fresh = false };
+        const bytes = rows * key.c * 4;
+        if (r.n == max or r.used + bytes > cap) return null;
+        r.keys[r.n] = key;
+        r.at[r.n] = r.used;
+        r.n += 1;
+        r.used += bytes;
+        return .{ .at = r.used - bytes, .fresh = true };
+    }
+};
+
+/// The routed experts' slices of one buffer: slots, count, pairs, where, inputs x2, products, act, down, out.
+pub const ExpertScratch = struct {
+    at: [10]usize,
+    bytes: usize,
+
+    pub fn sizes(rows: usize, topk: usize, hidden: usize, inter: usize) [10]usize {
+        const n = rows * topk;
+        return .{ n * 12, 4, n * 4, n * 4, n * hidden * 2, n * hidden * 2, n * inter * 8, n * inter * 2, n * hidden * 4, n * hidden * 2 };
+    }
+
+    pub fn of(rows: usize, topk: usize, hidden: usize, inter: usize) ExpertScratch {
+        var s: ExpertScratch = .{ .at = undefined, .bytes = 0 };
+        for (&s.at, sizes(rows, topk, hidden, inter)) |*at, n| {
+            at.* = s.bytes;
+            s.bytes += std.mem.alignForward(usize, n, 256);
+        }
+        return s;
+    }
+};
+
 /// What a graph owns for a TFQ6 pack: the dense shards and every layer's mapped experts.
 pub const Pack = struct {
     dense: Dense = .{},
