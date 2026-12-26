@@ -13,6 +13,7 @@ pub const kda_chunk_nax = @embedFile("ling/kda_chunk_nax.metal");
 pub const csa_indexer = @embedFile("ling/csa_indexer.metal");
 pub const moe_fp8_nax = @embedFile("ling/moe_fp8_nax.metal");
 pub const ling_kda = @embedFile("ling/kda.metal");
+pub const dspark = @embedFile("ling/dspark.metal");
 pub const nemotron_sample = @embedFile("nemotron/nemotron_sample.metal");
 /// The shared dense TFQ6 kernels: input rotation and the A16 decoders.
 pub const tfq6_dense = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_part1.metal") ++
