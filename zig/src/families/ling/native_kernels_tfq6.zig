@@ -31,10 +31,33 @@ const DenseArgs = extern struct {
 /// Tfq6MoeArgs in deepseek_v41/tfq6_common.metal.
 const MoeArgs = extern struct { hidden: u32, inter: u32, topk: u32, pairs: u32, ks_gu: u32 = 1, ks_dn: u32 = 1, limit: f32, pad0: u32 = 0 };
 const PlanArgs = extern struct { pairs: u32, experts: u32 };
+/// LingTfq6RowsArgs in ling/tfq6_prompt.metal.
+const RowsArgs = extern struct { k: u32, n: u32, rows: u32 = 0, rate_x2: u32 = 0, proj: u32 = 0 };
 const SumArgs = extern struct { hidden: u32, topk: u32, has_shared: u32 };
 
 /// Gate/up and down come in four forms: one row, exactly two, two or three, and any number of rows an expert.
 const Counts = enum { one, two, three, many };
+
+/// Prompt rounds on the tensor units: a block of a matrix is decoded once for up to `rows` rows.
+pub const Prompt = struct {
+    const rows = 64;
+    /// The smallest rounds the kernels win, measured on an M5 Ultra; both stay above 16 rows, whose bits drafts need.
+    pub const dense_from = 97;
+    const routed_from = 25;
+    dense: mtl.Pipeline,
+    experts: mtl.Pipeline,
+
+    fn load(device: mtl.Device) ?Prompt {
+        const lib = mtl.Library.fromSourceNoLog(device, sources.tfq6_prompt, mtl.CompileOptions.mlx()) catch return null;
+        defer lib.deinit();
+        const dense = mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_dense", false) catch return null;
+        const routed = mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_experts", false) catch {
+            dense.deinit();
+            return null;
+        };
+        return .{ .dense = dense, .experts = routed };
+    }
+};
 
 /// Rates the container allows, in half bits; a fixed-rate decoder is looked up for each.
 const rates = 13;
@@ -54,8 +77,10 @@ pub const Pipes = struct {
     down: [4]mtl.Pipeline,
     down_out: mtl.Pipeline,
     sum: mtl.Pipeline,
+    prompt: ?Prompt,
 
-    pub fn load(device: mtl.Device) !Pipes {
+    /// `tensor_units`: prompt rounds may use them, where the GPU and the system have them.
+    pub fn load(device: mtl.Device, tensor_units: bool) !Pipes {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         var p: Pipes = undefined;
@@ -88,10 +113,15 @@ pub const Pipes = struct {
             p.gate_up[i] = try mtl.Pipeline.init(device, moe, try std.fmt.bufPrint(&buf, "tfq6_dsv41_gu_8sg_ks8_{s}", .{form}), false);
             p.down[i] = try mtl.Pipeline.init(device, moe, try std.fmt.bufPrint(&buf, "tfq6_dsv41_down_tr8_ks6_{s}", .{form}), false);
         }
+        p.prompt = if (tensor_units) Prompt.load(device) else null;
         return p;
     }
 
     pub fn deinit(p: *Pipes) void {
+        if (p.prompt) |x| {
+            x.dense.deinit();
+            x.experts.deinit();
+        }
         for (&p.gate_up) |*x| x.deinit();
         for (&p.down) |*x| x.deinit();
         for (p.decode_one, p.decode_rows, p.decode_split) |one, many, split_form| {
@@ -162,7 +192,15 @@ pub const Pipes = struct {
         }
     }
 
-    /// The second half of `split`, after a barrier: BF16 rows from the sums.
+    /// `split` for a prompt round, on the tensor units; the caller has checked `prompt`.
+    pub fn promptRows(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, rot: Ref, sums: Ref, rows: u32) void {
+        e.setPipeline(p.prompt.?.dense);
+        bind(e, .{ Ref{ .buf = m.buf, .off = m.at.words }, Ref{ .buf = m.buf, .off = m.at.scales }, rot, sums });
+        e.setValue(RowsArgs{ .k = m.at.c, .n = m.at.r, .rows = rows, .rate_x2 = m.at.rate_x2 }, 4);
+        e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + Prompt.rows - 1) / Prompt.rows, 1), mtl.Size.of(128, 1, 1));
+    }
+
+    /// The second half of `split` or `promptRows`, after a barrier: BF16 rows from the sums.
     pub fn splitOut(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, sums: Ref, out: Ref, rows: u32, ldo: u32) void {
         e.setPipeline(p.split_out);
         bind(e, .{ sums, out, Ref{ .buf = m.buf, .off = m.at.sv orelse 0 } });
@@ -231,7 +269,15 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(32, 1, 1));
     e.barrier();
 
-    for (forms(c.rows)) |form| {
+    const prompt = if (c.rows >= Prompt.routed_from) p.prompt else null;
+    if (prompt) |t| {
+        e.setPipeline(t.experts);
+        for (0..2) |up| {
+            bind(e, .{ words, scales, desc, s.slots, s.nslots, s.x_gate, s.x_up, s.gate_up.at(up * n * c.inter * 4) });
+            e.setValue(RowsArgs{ .k = c.hidden, .n = c.inter, .proj = @intCast(up) }, 8);
+            e.dispatchGroups(mtl.Size.of(c.inter / 128, slots, 1), mtl.Size.of(128, 1, 1));
+        }
+    } else for (forms(c.rows)) |form| {
         e.setPipeline(p.gate_up[@backingInt(form)]);
         bind(e, .{ words, scales, desc, s.slots, s.nslots, s.x_gate, s.x_up, s.gate_up });
         e.setValue(a, 8);
@@ -245,7 +291,12 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.dispatchGroups(mtl.Size.of(c.inter / 128, n, 1), mtl.Size.of(32, 1, 1));
     e.barrier();
 
-    for (forms(c.rows)) |form| {
+    if (prompt) |t| {
+        e.setPipeline(t.experts);
+        bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.act, s.down });
+        e.setValue(RowsArgs{ .k = c.inter, .n = c.hidden, .proj = 2 }, 8);
+        e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(128, 1, 1));
+    } else for (forms(c.rows)) |form| {
         e.setPipeline(p.down[@backingInt(form)]);
         bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.down });
         e.setValue(a, 7);

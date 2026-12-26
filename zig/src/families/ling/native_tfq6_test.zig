@@ -276,20 +276,24 @@ test "Ling TFQ6 scratch: a 512-row step's rotations and the routed experts' slic
     for (steps) |step| widest = widest.widest(step);
     try t.expectEqual(native.Rotations.Step{ .cols = 5 * hidden, .out = 5 * 8192 }, widest);
     for ([_]usize{ 32, rows }) |rows_max| {
-        const room = native.Rotations.scratchBytes(rows_max, widest);
+        const room = native.Rotations.scratchBytes(rows_max, widest, false);
+        const prompt_room = native.Rotations.scratchBytes(rows_max, widest, true);
+        try t.expect(prompt_room >= room);
         for (steps) |step| for (1..rows_max + 1) |n| {
             var one: native.Rotations = .{};
             try t.expect(one.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = step.cols, .orig_c = step.cols }, n, room) != null);
             const small = n <= 16 and (step.out <= 128 * 128 or n <= 2);
             try t.expectEqual(small, one.splits(n, step.out, room));
             if (small) try t.expect(one.used + n * step.out * 4 <= room);
+            // a prompt round's scratch holds the sums of every step at every number of rows
+            try t.expect(one.holds(n, step.out, prompt_room));
         };
     }
     // a graph whose widest step is one narrow, tall matrix: the sums need the room added for them, to the byte
     const lone: native.Rotations.Step = .{ .cols = hidden, .out = 128 * 128 };
     var tall: native.Rotations = .{};
     _ = tall.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = hidden, .orig_c = hidden }, 16, cap).?;
-    try t.expect(tall.splits(16, lone.out, native.Rotations.scratchBytes(32, lone)));
+    try t.expect(tall.splits(16, lone.out, native.Rotations.scratchBytes(32, lone, false)));
     try t.expect(!tall.splits(16, lone.out, 32 * hidden * 4));
     var wide: native.Rotations = .{};
     _ = wide.place(.{ .x = 1, .x_off = 0, .signs = 0, .su = null, .c = 32768 + 128, .orig_c = 32768 + 128 }, 1, cap).?;

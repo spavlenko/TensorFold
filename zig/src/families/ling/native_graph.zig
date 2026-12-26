@@ -271,7 +271,7 @@ pub const Graph = struct {
                 pack.dense = try tfq6.Dense.open(gpa, io, device, dir, &r.why);
                 r.tfq6 = &pack.dense;
             }
-            pipes = try tfq6_kernels.Pipes.load(device);
+            pipes = try tfq6_kernels.Pipes.load(device, k.bf16_nax != null);
         }
         const packed_experts: ?Tfq6Routed = if (found.any()) .{ .io = io, .dir = dir, .kept = &pack } else null;
 

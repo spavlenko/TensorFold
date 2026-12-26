@@ -227,12 +227,18 @@ pub const Rotations = struct {
     pub fn splits(r: *const Rotations, rows: usize, out: usize, cap: usize) bool {
         // one row's block sums of a matrix have to fit a threadgroup's 32 KiB
         for (r.keys[0..r.n]) |k| if (k.c > 32768) return false;
-        return r.n > 0 and rows <= 16 and (out <= 128 * 128 or rows <= 2) and r.used + rows * out * 4 <= cap;
+        return rows <= 16 and (out <= 128 * 128 or rows <= 2) and r.holds(rows, out, cap);
+    }
+
+    /// Whether `out` FP32 sums a row fit behind the rotated inputs of a step of `rows` rows.
+    pub fn holds(r: *const Rotations, rows: usize, out: usize, cap: usize) bool {
+        return r.n > 0 and r.used + rows * out * 4 <= cap;
     }
 
     /// The scratch for rounds of `rows_max` rows: the widest step's inputs, and room for any split step's sums.
-    pub fn scratchBytes(rows_max: usize, widest: Step) usize {
+    pub fn scratchBytes(rows_max: usize, widest: Step, prompt_sums: bool) usize {
         const out: usize = widest.out;
+        if (prompt_sums) return @max(rows_max, 32) * (widest.cols + out) * 4;
         const few: usize = @min(out, 128 * 128); // typed: @min alone gives too narrow a type to multiply in
         return rows_max * widest.cols * 4 + @max(16 * few, 2 * out) * 4;
     }

@@ -39,12 +39,14 @@ struct LingTfq6PlanArgs {
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (t == 0u) nslots[0] = total.y;
-  for (uint p = t; p < a.pairs; p += 256u) {
-    const uint e = ids[p];
+  for (uint e = t; e < a.experts; e += 256u) {
     uint pos = first[e];
-    for (uint q = 0u; q < p; ++q) pos += ids[q] == e ? 1u : 0u;
-    pairs[pos] = p;
-    where[p] = pos;
+    const uint end = pos + atomic_load_explicit(&count[e], memory_order_relaxed);
+    for (uint p = 0u; pos < end; ++p) {
+      if (ids[p] != e) continue;
+      pairs[pos] = p;
+      where[p] = pos++;
+    }
   }
 }
 

@@ -6,7 +6,7 @@ pub const manifest_name = "tfq6_manifest.json";
 /// Dense shards one manifest may list.
 pub const max_shards = 64;
 /// Prompt rows a round for a TFQ6 pack: the routed scratch grows with rows times picks.
-pub const prefill_rows: u32 = 512;
+pub const prefill_rows: u32 = 2048;
 
 /// `moe_LNN.tffp6`, the routed experts of one layer as tfq6-moe-convert names them.
 pub fn expertsName(buf: []u8, layer: usize) ![]const u8 {
