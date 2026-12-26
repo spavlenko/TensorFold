@@ -436,6 +436,20 @@ pub fn metal(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         },
     }) });
     b.step("test-ling-route-gpu", "Ling grouped route on this GPU against the host formula").dependOn(&b.addRunArtifact(ling_gpu).step);
+    const ling_prompt = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/ling_tfq6_prompt_gpu.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "metal", .module = metal_mod },
+            .{ .name = "tfq6_format", .module = b.createModule(.{ .root_source_file = b.path("zig/src/core/tfq6_format.zig") }) },
+            .{ .name = "ling_sources", .module = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/ling_sources.zig") }) },
+        },
+    }) });
+    const ling_prompt_run = b.addRunArtifact(ling_prompt);
+    ling_prompt_run.has_side_effects = true;
+    b.step("test-ling-tfq6-prompt-gpu", "Ling TFQ6 prompt kernels on this GPU against the host's sums").dependOn(&ling_prompt_run.step);
     // limits_sources.zig's moe_source and main's kernel, copied so the test module needs none of qwen4's other imports.
     const q4_route_files = b.addWriteFiles();
     for ([_][]const u8{ "zig/src/families/qwen4/moe_route.metal", "zig/src/families/qwen4/moe_geometry.zig", "zig/tests/contract/qwen4_route_main.metal" }) |file| _ = q4_route_files.addCopyFile(b.path(file), std.fs.path.basename(file));

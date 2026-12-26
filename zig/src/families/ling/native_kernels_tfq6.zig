@@ -33,6 +33,8 @@ const MoeArgs = extern struct { hidden: u32, inter: u32, topk: u32, pairs: u32, 
 const PlanArgs = extern struct { pairs: u32, experts: u32 };
 /// LingTfq6RowsArgs in ling/tfq6_prompt.metal.
 const RowsArgs = extern struct { k: u32, n: u32, rows: u32 = 0, rate_x2: u32 = 0, proj: u32 = 0 };
+/// LingTfq6SplitArgs in ling/tfq6_prompt.metal.
+const SplitArgs = extern struct { rows: u32, ldx: u32, cols: u32, k: u32, has_su: u32 };
 const SumArgs = extern struct { hidden: u32, topk: u32, has_shared: u32 };
 
 /// Gate/up and down come in four forms: one row, exactly two, two or three, and any number of rows an expert.
@@ -42,20 +44,26 @@ const Counts = enum { one, two, three, many };
 pub const Prompt = struct {
     const rows = 64;
     /// The smallest rounds the kernels win, measured on an M5 Ultra; both stay above 16 rows, whose bits drafts need.
-    pub const dense_from = 97;
+    pub const dense_from = 17;
     const routed_from = 25;
+    /// Int8 digits of a dense matrix's rotated input; with their scales they fit the FP32 rows' room.
+    const digits = 2;
+    split: mtl.Pipeline,
     dense: mtl.Pipeline,
     experts: mtl.Pipeline,
 
     fn load(device: mtl.Device) ?Prompt {
         const lib = mtl.Library.fromSourceNoLog(device, sources.tfq6_prompt, mtl.CompileOptions.mlx()) catch return null;
         defer lib.deinit();
-        const dense = mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_dense", false) catch return null;
-        const routed = mtl.Pipeline.initOptional(device, lib, "tf_ling_tfq6_prompt_experts", false) catch {
-            dense.deinit();
-            return null;
-        };
-        return .{ .dense = dense, .experts = routed };
+        var p: Prompt = undefined;
+        const names = .{ std.fmt.comptimePrint("tf_ling_tfq6_prompt_split{d}", .{digits}), std.fmt.comptimePrint("tf_ling_tfq6_prompt_dense{d}", .{digits}), "tf_ling_tfq6_prompt_experts" };
+        inline for (names, .{ "split", "dense", "experts" }, 0..) |name, field, i| {
+            @field(p, field) = mtl.Pipeline.initOptional(device, lib, name, false) catch {
+                inline for (.{ "split", "dense", "experts" }, 0..) |made, j| if (j < i) @field(p, made).deinit();
+                return null;
+            };
+        }
+        return p;
     }
 };
 
@@ -119,6 +127,7 @@ pub const Pipes = struct {
 
     pub fn deinit(p: *Pipes) void {
         if (p.prompt) |x| {
+            x.split.deinit();
             x.dense.deinit();
             x.experts.deinit();
         }
@@ -192,11 +201,24 @@ pub const Pipes = struct {
         }
     }
 
-    /// `split` for a prompt round, on the tensor units; the caller has checked `prompt`.
+    /// Where the digits' scales lie in the room of a prompt round's rotated input.
+    fn unitsAt(m: *const native.Matrix, rot: Ref, rows: u32) Ref {
+        return rot.at(@as(usize, rows) * m.at.c * Prompt.digits);
+    }
+
+    /// `rotateInput` for a prompt round: the rotated rows as int8 digits; the caller has checked `prompt`.
+    pub fn promptInput(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, x: Ref, rot: Ref, rows: u32, ldx: u32) void {
+        e.setPipeline(p.prompt.?.split);
+        bind(e, .{ x, Ref{ .buf = m.buf, .off = m.at.su orelse 0 }, rot, unitsAt(m, rot, rows) });
+        e.setValue(SplitArgs{ .rows = rows, .ldx = ldx, .cols = m.at.orig_c, .k = m.at.c, .has_su = @intFromBool(m.at.su != null) }, 4);
+        e.dispatchGroups(mtl.Size.of(m.at.c / 128, rows, 1), mtl.Size.of(32, 1, 1));
+    }
+
+    /// `split` for a prompt round, on the tensor units, from `promptInput`'s digits.
     pub fn promptRows(p: *const Pipes, e: mtl.ComputeEncoder, m: *const native.Matrix, rot: Ref, sums: Ref, rows: u32) void {
         e.setPipeline(p.prompt.?.dense);
-        bind(e, .{ Ref{ .buf = m.buf, .off = m.at.words }, Ref{ .buf = m.buf, .off = m.at.scales }, rot, sums });
-        e.setValue(RowsArgs{ .k = m.at.c, .n = m.at.r, .rows = rows, .rate_x2 = m.at.rate_x2 }, 4);
+        bind(e, .{ Ref{ .buf = m.buf, .off = m.at.words }, Ref{ .buf = m.buf, .off = m.at.scales }, rot, unitsAt(m, rot, rows), sums });
+        e.setValue(RowsArgs{ .k = m.at.c, .n = m.at.r, .rows = rows, .rate_x2 = m.at.rate_x2 }, 5);
         e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + Prompt.rows - 1) / Prompt.rows, 1), mtl.Size.of(256, 1, 1));
     }
 

@@ -30,20 +30,25 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
         var slices: tfq6.Rotations = .{};
         var out: usize = 0;
         var to = from;
+        var fresh: [tfq6.Rotations.max]struct { m: *const tfq6.Matrix, p: *const Proj, at: usize } = undefined;
         fit: while (to < products.len) : (to += 1) {
             const p = &products[to];
             if (p.w != .tfq6) continue;
             for (p.w.tfq6.parts[0..p.w.tfq6.n]) |*m| {
                 const slot = slices.place(rotation(p, m), rows_n, cap) orelse break :fit;
-                if (slot.fresh) g.tfq6_pipes.?.rotateInput(e, m, p.x, rot.at(slot.at), rows_n, p.K);
+                if (slot.fresh) fresh[slices.n - 1] = .{ .m = m, .p = p, .at = slot.at };
                 out += m.at.r;
             }
         }
         // the scratch holds any one product (rotCols), so a step is cut only between products
         if (to == from) @panic("ling: the TFQ6 rotation scratch is smaller than one product");
+        const prompt = rows_n >= tfq6_kernels.Prompt.dense_from and slices.holds(rows_n, out, cap) and g.tfq6_pipes.?.prompt != null;
+        for (fresh[0..slices.n]) |f| {
+            const pipes = &g.tfq6_pipes.?;
+            if (prompt) pipes.promptInput(e, f.m, f.p.x, rot.at(f.at), rows_n, f.p.K) else pipes.rotateInput(e, f.m, f.p.x, rot.at(f.at), rows_n, f.p.K);
+        }
         if (slices.n > 0) e.barrier();
         // a step too small to fill the cores splits each tile's blocks between simdgroups, with the same sums
-        const prompt = rows_n >= tfq6_kernels.Prompt.dense_from and slices.holds(rows_n, out, cap) and g.tfq6_pipes.?.prompt != null;
         const split = prompt or slices.splits(rows_n, out, cap);
         var sums = rot.at(slices.used);
         for (products[from..to]) |*p| switch (p.w) {
