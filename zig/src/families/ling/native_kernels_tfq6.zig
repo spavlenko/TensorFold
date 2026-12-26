@@ -39,8 +39,11 @@ const SumArgs = extern struct { hidden: u32, topk: u32, has_shared: u32 };
 const Counts = enum { one, two, three, many };
 
 /// Prompt rounds on the tensor units: a block of a matrix is decoded once for up to `rows` rows.
-const Prompt = struct {
+pub const Prompt = struct {
     const rows = 64;
+    /// The smallest rounds the kernels win, measured on an M5 Ultra; both stay above 16 rows, whose bits drafts need.
+    pub const dense_from = 97;
+    const routed_from = 25;
     dense: mtl.Pipeline,
     experts: mtl.Pipeline,
 
@@ -266,7 +269,7 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(32, 1, 1));
     e.barrier();
 
-    const prompt = if (c.rows > 16) p.prompt else null;
+    const prompt = if (c.rows >= Prompt.routed_from) p.prompt else null;
     if (prompt) |t| {
         e.setPipeline(t.experts);
         for (0..2) |up| {

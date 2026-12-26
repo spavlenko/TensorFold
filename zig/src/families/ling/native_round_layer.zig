@@ -42,7 +42,7 @@ pub fn project(k: *const kernels.Kernels, g: *const Graph, sc: *const Scratch, e
         if (to == from) @panic("ling: the TFQ6 rotation scratch is smaller than one product");
         if (slices.n > 0) e.barrier();
         // a step too small to fill the cores splits each tile's blocks between simdgroups, with the same sums
-        const prompt = rows_n > 16 and slices.holds(rows_n, out, cap) and g.tfq6_pipes.?.prompt != null;
+        const prompt = rows_n >= tfq6_kernels.Prompt.dense_from and slices.holds(rows_n, out, cap) and g.tfq6_pipes.?.prompt != null;
         const split = prompt or slices.splits(rows_n, out, cap);
         var sums = rot.at(slices.used);
         for (products[from..to]) |*p| switch (p.w) {
