@@ -325,10 +325,11 @@ template [[host_name("tfq6_decode_mtp_a8_f32")]]   [[kernel]] decltype(tfq6_deco
 template [[host_name("tfq6_prefill_a8_bf16")]]     [[kernel]] decltype(tfq6_prefill_a8_impl<0u, bfloat>)     tfq6_prefill_a8_impl<0u, bfloat>;
 template [[host_name("tfq6_prefill_a8_f32")]]      [[kernel]] decltype(tfq6_prefill_a8_impl<0u, float>)      tfq6_prefill_a8_impl<0u, float>;
 
-// Hot uniform-rate compile-time specialized instantiations (3.0, 3.5, 4.0 bpw)
+// Hot uniform-rate compile-time specialized instantiations (3.0, 3.5, 4.0, 6.0 bpw)
 template [[host_name("tfq6_decode_m1_a16_bf16_r6")]]  [[kernel]] decltype(tfq6_decode_m1_a16_impl<6u, bfloat>)  tfq6_decode_m1_a16_impl<6u, bfloat>;
 template [[host_name("tfq6_decode_m1_a16_bf16_r7")]]  [[kernel]] decltype(tfq6_decode_m1_a16_impl<7u, bfloat>)  tfq6_decode_m1_a16_impl<7u, bfloat>;
 template [[host_name("tfq6_decode_m1_a16_bf16_r8")]]  [[kernel]] decltype(tfq6_decode_m1_a16_impl<8u, bfloat>)  tfq6_decode_m1_a16_impl<8u, bfloat>;
+template [[host_name("tfq6_decode_m1_a16_bf16_r12")]] [[kernel]] decltype(tfq6_decode_m1_a16_impl<12u, bfloat>) tfq6_decode_m1_a16_impl<12u, bfloat>;
 template [[host_name("tfq6_decode_m1_a16_f32_r6")]]   [[kernel]] decltype(tfq6_decode_m1_a16_impl<6u, float>)   tfq6_decode_m1_a16_impl<6u, float>;
 template [[host_name("tfq6_decode_m1_a16_f32_r7")]]   [[kernel]] decltype(tfq6_decode_m1_a16_impl<7u, float>)   tfq6_decode_m1_a16_impl<7u, float>;
 template [[host_name("tfq6_decode_m1_a16_f32_r8")]]   [[kernel]] decltype(tfq6_decode_m1_a16_impl<8u, float>)   tfq6_decode_m1_a16_impl<8u, float>;
@@ -336,6 +337,7 @@ template [[host_name("tfq6_decode_m1_a16_f32_r8")]]   [[kernel]] decltype(tfq6_d
 template [[host_name("tfq6_decode_mtp_a16_bf16_r6")]] [[kernel]] decltype(tfq6_decode_mtp_a16_impl<6u, bfloat>) tfq6_decode_mtp_a16_impl<6u, bfloat>;
 template [[host_name("tfq6_decode_mtp_a16_bf16_r7")]] [[kernel]] decltype(tfq6_decode_mtp_a16_impl<7u, bfloat>) tfq6_decode_mtp_a16_impl<7u, bfloat>;
 template [[host_name("tfq6_decode_mtp_a16_bf16_r8")]] [[kernel]] decltype(tfq6_decode_mtp_a16_impl<8u, bfloat>) tfq6_decode_mtp_a16_impl<8u, bfloat>;
+template [[host_name("tfq6_decode_mtp_a16_bf16_r12")]] [[kernel]] decltype(tfq6_decode_mtp_a16_impl<12u, bfloat>) tfq6_decode_mtp_a16_impl<12u, bfloat>;
 template [[host_name("tfq6_decode_mtp_a16_f32_r6")]]  [[kernel]] decltype(tfq6_decode_mtp_a16_impl<6u, float>)  tfq6_decode_mtp_a16_impl<6u, float>;
 template [[host_name("tfq6_decode_mtp_a16_f32_r7")]]  [[kernel]] decltype(tfq6_decode_mtp_a16_impl<7u, float>)  tfq6_decode_mtp_a16_impl<7u, float>;
 template [[host_name("tfq6_decode_mtp_a16_f32_r8")]]  [[kernel]] decltype(tfq6_decode_mtp_a16_impl<8u, float>)  tfq6_decode_mtp_a16_impl<8u, float>;
