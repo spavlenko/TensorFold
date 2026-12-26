@@ -466,7 +466,6 @@ pub const Metal = struct {
         const pool = mtl.objc.Pool.push();
         defer pool.pop();
         const total_layers = m.graph.layers.len;
-        const cb_group: usize = 8;
         const tap_cap: ?round.TapCapture = if (tap_from_row < ids.len)
             if (m.tap_scratch) |dst|
                 if (m.tap_pipe) |pipe|
@@ -485,40 +484,30 @@ pub const Metal = struct {
             m.copyCapturedTaps(segments, ids.len, tap_from_row);
             return;
         }
-        if (ids.len >= 32 and total_layers > cb_group) {
-            var cbs: [72]mtl.CommandBuffer = undefined;
-            var n_cb: usize = 0;
-            var s_l: usize = 0;
-            while (s_l < total_layers) : (s_l += cb_group) {
-                const e_l = @min(s_l + cb_group, total_layers);
-                const cb = m.queue.commandBuffer();
-                if (n_cb > 0) cb.waitForEvent(m.step_ev, m.step_tick);
-                round.encodeRangeFull(m.k, m.graph, &m.scratch, &m.state, cb, s_l, e_l, mode, if (s_l == 0) vis_copy else null, tap_cap, sample_spans);
-                if (e_l < total_layers) {
-                    m.step_tick += 1;
-                    cb.signalEvent(m.step_ev, m.step_tick);
-                }
-                cb.commit();
-                cbs[n_cb] = cb;
-                n_cb += 1;
+        // the GPU works on the first layers while the rest is encoded
+        var cbs: [72]mtl.CommandBuffer = undefined;
+        var n_cb: usize = 0;
+        var s_l: usize = 0;
+        while (n_cb == 0 or s_l < total_layers) {
+            const e_l = @import("native_kernels_types.zig").groupEnd(s_l, ids.len, total_layers);
+            const cb = m.queue.commandBuffer();
+            if (n_cb > 0) cb.waitForEvent(m.step_ev, m.step_tick);
+            round.encodeRangeFull(m.k, m.graph, &m.scratch, &m.state, cb, s_l, e_l, mode, if (s_l == 0) vis_copy else null, tap_cap, sample_spans);
+            if (e_l < total_layers) {
+                m.step_tick += 1;
+                cb.signalEvent(m.step_ev, m.step_tick);
             }
-            cbs[n_cb - 1].wait();
-            for (cbs[0..n_cb]) |cb| {
-                if (cb.failure() != null) {
-                    m.healthy.store(false, .release);
-                    return error.LingGpuFailed;
-                }
-            }
-            m.copyCapturedTaps(segments, ids.len, tap_from_row);
-            return;
+            cb.commit();
+            cbs[n_cb] = cb;
+            n_cb += 1;
+            s_l = e_l;
         }
-        const cb = m.queue.commandBuffer();
-        round.encodeRangeFull(m.k, m.graph, &m.scratch, &m.state, cb, 0, total_layers, mode, vis_copy, tap_cap, sample_spans);
-        cb.commit();
-        cb.wait();
-        if (cb.failure() != null) {
-            m.healthy.store(false, .release);
-            return error.LingGpuFailed;
+        cbs[n_cb - 1].wait();
+        for (cbs[0..n_cb]) |cb| {
+            if (cb.failure() != null) {
+                m.healthy.store(false, .release);
+                return error.LingGpuFailed;
+            }
         }
         m.copyCapturedTaps(segments, ids.len, tap_from_row);
     }

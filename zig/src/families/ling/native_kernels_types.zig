@@ -266,3 +266,22 @@ test "fp8Moe host validation refuses malformed shapes and expert ranges" {
     try t.expect(!validRdmaSplit(true, 1, 1));
     try t.expect(validRdmaSplit(true, 128, 256));
 }
+
+/// Where the command buffer that starts at layer `from` ends: 8 layers each, for a window 8 and then the rest.
+pub fn groupEnd(from: usize, rows: usize, layers: usize) usize {
+    return if (from == 0 or rows >= 32) @min(from + 8, layers) else layers;
+}
+
+test "Ling rounds: command buffers cover every layer once, two of them for a window" {
+    for ([_]usize{ 0, 1, 7, 8, 9, 63, 72, 80 }) |layers| for ([_]usize{ 1, 6, 16, 31, 32, 2048 }) |rows| {
+        var at: usize = 0;
+        var buffers: usize = 0;
+        while (buffers == 0 or at < layers) : (buffers += 1) {
+            const end = groupEnd(at, rows, layers);
+            try std.testing.expect(end <= layers and (end > at or layers == 0));
+            at = end;
+        }
+        const want = if (rows >= 32) @max(1, (layers + 7) / 8) else if (layers > 8) @as(usize, 2) else 1;
+        try std.testing.expectEqual(want, buffers);
+    };
+}
