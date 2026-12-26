@@ -521,7 +521,7 @@ pub const Kernels = struct {
         e.setPipeline(k.csa_score);
         bind(e, .{ q_idx, w_idx, mrows, scores });
         e.setValue(a, 4);
-        e.dispatchGroups(mtl.Size.of((a.max_scored_blocks + 3) / 4, a.rows, 1), mtl.Size.of(128, 1, 1));
+        e.dispatchGroups(mtl.Size.of((a.max_scored_blocks + 63) / 64, a.rows, 1), mtl.Size.of(128, 1, 1));
     }
 
     pub fn csaTopk(k: *const Kernels, e: mtl.ComputeEncoder, scores: Ref, mrows: Ref, top_blocks: Ref, top_counts: Ref, a: CsaArgs) void {

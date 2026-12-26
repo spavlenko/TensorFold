@@ -167,7 +167,7 @@ struct LingCsaArgs {
     z[2u * t + 1u] = bfloat(fma(x1, c, x0 * s));
 }
 
-// Score all complete blocks b in 0..n_complete-1 for each row that needs sparse selection. Grid = (ceil(max_...
+// Scores of a row's complete blocks; a simdgroup takes 16, each query read once for them. Grid (blocks / 64, rows).
 [[kernel, max_total_threads_per_threadgroup(128)]] void tf_ling_csa_score(
     const device bfloat* q_idx [[buffer(0)]],        // [rows, idx_heads, 128]
     const device bfloat* w_idx [[buffer(1)]],        // [rows, idx_heads]
@@ -178,32 +178,42 @@ struct LingCsaArgs {
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tg.y;
-    const uint blk = tg.x * 4u + sg;
+    constexpr uint SPAN = 16u;
+    const uint row = tg.y, first = (tg.x * 4u + sg) * SPAN;
     if (row >= a.rows) return;
     const LingCsaRow mr = mrows[row];
     const uint n_complete = (mr.pos + 1u) / a.ratio;
-    if (n_complete <= a.budget || blk >= n_complete) return;
+    if (n_complete <= a.budget || first >= n_complete) return;
+    const uint count = min(SPAN, n_complete - first);
 
-    const device bfloat* kb = a.idx_k_cache + (ulong(mr.slot) * a.max_blocks + blk) * 128u + lane * 4u;
-    const float4 kv = float4(float(kb[0]), float(kb[1]), float(kb[2]), float(kb[3]));
-    const device bfloat* qr = q_idx + ulong(row) * a.idx_heads * 128u + lane * 4u;
+    const device bfloat4* kb = (const device bfloat4*)(a.idx_k_cache + (ulong(mr.slot) * a.max_blocks + first) * 128u);
+    const device bfloat4* qr = (const device bfloat4*)(q_idx + ulong(row) * a.idx_heads * 128u);
     const device bfloat* wr = w_idx + ulong(row) * a.idx_heads;
 
-    float total = 0.0f;
+    // Each lane holds its 4 of a key's 128 dims, for all 16 blocks.
+    float4 kv[SPAN];
+    float total[SPAN];
+#pragma clang loop unroll(full)
+    for (uint b = 0u; b < SPAN; ++b) {
+        kv[b] = b < count ? float4(kb[b * 32u + lane]) : float4(0.0f);
+        total[b] = 0.0f;
+    }
     for (uint h = 0u; h < a.idx_heads; ++h) {
-        const device bfloat* qh = qr + ulong(h) * 128u;
-        float p = float(qh[0]) * kv.x;
-        p = fma(float(qh[1]), kv.y, p);
-        p = fma(float(qh[2]), kv.z, p);
-        p = fma(float(qh[3]), kv.w, p);
-        const float dot = simd_sum(p);
-        if (lane == 0u && dot > 0.0f) {
-            total = fma(dot, float(wr[h]), total);
+        const float4 q = float4(qr[h * 32u + lane]);
+        const float w = float(wr[h]);
+#pragma clang loop unroll(full)
+        for (uint b = 0u; b < SPAN; ++b) {
+            float p = q.x * kv[b].x;
+            p = fma(q.y, kv[b].y, p);
+            p = fma(q.z, kv[b].z, p);
+            p = fma(q.w, kv[b].w, p);
+            const float dot = simd_sum(p);
+            if (dot > 0.0f) total[b] = fma(dot, w, total[b]);
         }
     }
     if (lane == 0u) {
-        scores[ulong(row) * a.max_scored_blocks + blk] = total;
+        device float* out = scores + ulong(row) * a.max_scored_blocks + first;
+        for (uint b = 0u; b < count; ++b) out[b] = total[b];
     }
 }
 
