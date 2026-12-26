@@ -1,0 +1,106 @@
+// Ling's own steps around the shared TFQ6 routed-expert kernels: pair plan, clamped SwiGLU and weighted sum.
+
+struct LingTfq6PlanArgs {
+  uint pairs;
+  uint experts;
+};
+
+// Groups the picks by expert, in expert order and then pair order: slots of [expert, first, count]. One thread.
+kernel void tf_ling_tfq6_plan(const device uint* ids [[buffer(0)]], device uint* slots [[buffer(1)]],
+                              device uint* nslots [[buffer(2)]], device uint* pairs [[buffer(3)]],
+                              device uint* where [[buffer(4)]], constant LingTfq6PlanArgs& a [[buffer(5)]],
+                              threadgroup uint* next [[threadgroup(0)]]) {
+  for (uint e = 0u; e < a.experts; ++e) next[e] = 0u;
+  for (uint p = 0u; p < a.pairs; ++p) next[ids[p]] += 1u;
+  uint at = 0u, n = 0u;
+  for (uint e = 0u; e < a.experts; ++e) {
+    const uint count = next[e];
+    if (count == 0u) continue;
+    slots[3u * n] = e;
+    slots[3u * n + 1u] = at;
+    slots[3u * n + 2u] = count;
+    next[e] = at;
+    at += count;
+    ++n;
+  }
+  nslots[0] = n;
+  for (uint p = 0u; p < a.pairs; ++p) {
+    const uint pos = next[ids[p]]++;
+    pairs[pos] = p;
+    where[p] = pos;
+  }
+}
+
+inline float4 tf_ling_bf16x4(float4 v) {
+  return float4(float(bfloat(v.x)), float(bfloat(v.y)), float(bfloat(v.z)), float(bfloat(v.w)));
+}
+
+// Undoes the gate/up rotation, applies Ling's SwiGLU (clamped after SiLU, BF16 at each step), rotates for down.
+[[kernel, max_total_threads_per_threadgroup(32)]] void tf_ling_tfq6_swiglu(
+    const device float* part_gu [[buffer(0)]], const device uint* pairs [[buffer(1)]],
+    const device uint* ids [[buffer(2)]], const device Tfq6ExpertDesc* descs [[buffer(3)]],
+    const device half* su_sv [[buffer(4)]], device half* act_rot [[buffer(5)]],
+    constant Tfq6MoeArgs& a [[buffer(6)]], uint3 gid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  const uint rb = gid.x, pos = gid.y, n_rb = a.N >> 7u;
+  if (rb >= n_rb || pos >= a.n_pairs) return;
+  const Tfq6ExpertDesc d = descs[ids[pairs[pos]]];
+  const device float* gp = part_gu + (ulong(pos) * n_rb + rb) * 128ul;
+  const device float* up = part_gu + ((ulong(a.n_pairs) + pos) * n_rb + rb) * 128ul;
+  float4 g = float4(gp[lane], gp[lane + 32u], gp[lane + 64u], gp[lane + 96u]);
+  float4 u = float4(up[lane], up[lane + 32u], up[lane + 64u], up[lane + 96u]);
+  tfq6_fwht128_simd4(g, lane, TFQ6_FWHT_SCALE);
+  tfq6_fwht128_simd4(u, lane, TFQ6_FWHT_SCALE);
+  const uint r0 = rb * 128u;
+  if (d.g_sv_off != TFQ6_NO_VEC) {
+    const device half* s = su_sv + d.g_sv_off + r0;
+    g *= float4(float(s[lane]), float(s[lane + 32u]), float(s[lane + 64u]), float(s[lane + 96u]));
+  }
+  if (d.u_sv_off != TFQ6_NO_VEC) {
+    const device half* s = su_sv + d.u_sv_off + r0;
+    u *= float4(float(s[lane]), float(s[lane + 32u]), float(s[lane + 64u]), float(s[lane + 96u]));
+  }
+  g = tf_ling_bf16x4(g);
+  u = tf_ling_bf16x4(u);
+  const float4 x = precise::exp(-abs(g));
+  float4 silu = tf_ling_bf16x4(select(g, g * x, g < 0.0f) / (1.0f + x));
+  if (a.swiglu_lim > 0.0f) {
+    silu = min(silu, float4(a.swiglu_lim));
+    u = clamp(u, float4(-a.swiglu_lim), float4(a.swiglu_lim));
+  }
+  float4 act = tf_ling_bf16x4(silu * u);
+  if (d.d_su_off != TFQ6_NO_VEC) {
+    const device half* s = su_sv + d.d_su_off + r0;
+    act *= float4(float(s[lane]), float(s[lane + 32u]), float(s[lane + 64u]), float(s[lane + 96u]));
+  }
+  if ((d.flags & 8u) != 0u) tfq6_prep_a8_simd4(act, lane);
+  else tfq6_fwht128_simd4(act, lane, TFQ6_FWHT_SCALE_Q4);
+  act = clamp(act, -65504.0f, 65504.0f);
+  device half* dst = act_rot + ulong(pos) * a.N + r0;
+  dst[lane] = half(act.x);
+  dst[lane + 32u] = half(act.y);
+  dst[lane + 64u] = half(act.z);
+  dst[lane + 96u] = half(act.w);
+}
+
+struct LingTfq6SumArgs {
+  uint hidden;
+  uint topk;
+  uint has_shared;
+};
+
+// Each row's experts in pick order: the FP32 weighted sum rounded to BF16, then the shared expert added.
+kernel void tf_ling_tfq6_sum(const device bfloat* eout [[buffer(0)]], const device uint* where [[buffer(1)]],
+                             const device float* weights [[buffer(2)]], const device bfloat* shared [[buffer(3)]],
+                             device bfloat* out [[buffer(4)]], constant LingTfq6SumArgs& a [[buffer(5)]],
+                             uint2 at [[thread_position_in_grid]]) {
+  float sum = 0.0f;
+  const ulong first = ulong(at.y) * a.topk;
+  for (uint s = 0u; s < a.topk; ++s) {
+    sum += float(eout[ulong(where[first + s]) * a.hidden + at.x]) * weights[first + s];
+  }
+  const ulong i = ulong(at.y) * a.hidden + at.x;
+  bfloat y = bfloat(sum);
+  if (a.has_shared != 0u) y = bfloat(float(y) + float(shared[i]));
+  out[i] = y;
+}

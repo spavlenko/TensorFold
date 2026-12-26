@@ -14,6 +14,13 @@ pub const csa_indexer = @embedFile("ling/csa_indexer.metal");
 pub const moe_fp8_nax = @embedFile("ling/moe_fp8_nax.metal");
 pub const ling_kda = @embedFile("ling/kda.metal");
 pub const nemotron_sample = @embedFile("nemotron/nemotron_sample.metal");
+/// The shared dense TFQ6 kernels: input rotation and the A16 decoders.
+pub const tfq6_dense = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_part1.metal") ++
+    @embedFile("tfq6/tfq6_part2.metal");
+/// The shared TFQ6 routed-expert decoders with Ling's own plan, SwiGLU and sum.
+pub const tfq6_moe = @embedFile("deepseek_v41/tfq6_common.metal") ++ "\n" ++
+    @embedFile("deepseek_v41/tfq6_dec_1sg.metal") ++ "\n" ++
+    @embedFile("deepseek_v41/tfq6_dec_split.metal") ++ "\n" ++ @embedFile("ling/tfq6_moe.metal");
 
 pub const core_fp4_e8m0 = @embedFile("core/fp4_e8m0.h");
 pub const kimi_common = @embedFile("kimi/kimi_common.h");
