@@ -64,9 +64,12 @@ pub const Pipes = struct {
         p.decode_one[0] = try mtl.Pipeline.init(device, dense, "tfq6_decode_m1_a16_bf16", false);
         p.decode_rows[0] = try mtl.Pipeline.init(device, dense, "tfq6_decode_mtp_a16_bf16", false);
         for (1..rates) |r| {
+            // most rates have no fixed form: the lookup keeps its message instead of logging an error
             var buf: [48]u8 = undefined;
-            p.decode_one[r] = mtl.Pipeline.initOptional(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_m1_a16_bf16_r{d}", .{r}), false) catch null;
-            p.decode_rows[r] = mtl.Pipeline.initOptional(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_mtp_a16_bf16_r{d}", .{r}), false) catch null;
+            var said: [256]u8 = undefined;
+            var said_len: usize = 0;
+            p.decode_one[r] = mtl.Pipeline.initWithLog(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_m1_a16_bf16_r{d}", .{r}), false, &said, &said_len) catch null;
+            p.decode_rows[r] = mtl.Pipeline.initWithLog(device, dense, try std.fmt.bufPrint(&buf, "tfq6_decode_mtp_a16_bf16_r{d}", .{r}), false, &said, &said_len) catch null;
         }
         const moe = try mtl.Library.fromSource(device, sources.tfq6_moe, mtl.CompileOptions.mlx());
         defer moe.deinit();
@@ -134,7 +137,8 @@ pub const Pipes = struct {
         // the per-row-block tables are read only for mixed rates, which the loader refuses
         bind(e, .{ at(m.buf, m.at.words), at(m.buf, m.at.scales), rot, out, at(m.buf, m.at.sv orelse 0), at(m.buf, 0), at(m.buf, 0) });
         e.setValue(args(m, rows, m.at.c, ldo), 7);
-        e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + 7) / 8, 1), mtl.Size.of(256, 1, 1));
+        // several rows: four simdgroups take two 16-row tiles each, so a loaded input serves both
+        e.dispatchGroups(mtl.Size.of(m.at.r / 128, (rows + 7) / 8, 1), mtl.Size.of(if (rows > 1) 128 else 256, 1, 1));
     }
 };
 
