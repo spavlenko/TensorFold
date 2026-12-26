@@ -21,6 +21,8 @@ pub const tfq6_dense = @embedFile("tfq6/tfq6.metal") ++ @embedFile("tfq6/tfq6_pa
 pub const tfq6_moe = @embedFile("deepseek_v41/tfq6_common.metal") ++ "\n" ++
     @embedFile("deepseek_v41/tfq6_dec_1sg.metal") ++ "\n" ++
     @embedFile("deepseek_v41/tfq6_dec_split.metal") ++ "\n" ++ @embedFile("ling/tfq6_moe.metal");
+/// TFQ6 products of prompt rounds on the tensor units; Metal 4 only.
+pub const tfq6_prompt = @embedFile("deepseek_v41/tfq6_common.metal") ++ "\n" ++ @embedFile("ling/tfq6_prompt.metal");
 
 pub const core_fp4_e8m0 = @embedFile("core/fp4_e8m0.h");
 pub const kimi_common = @embedFile("kimi/kimi_common.h");

@@ -146,8 +146,8 @@ pub const Scratch = struct {
     part: mtl.Buffer,
     rot: mtl.Buffer,
 
-    /// What a TFQ6 pack adds: the rotation scratch for its widest step, and the routed experts' room in `work_sc`.
-    pub const Tfq6Need = struct { widest: tfq6.Rotations.Step = .{}, routed: bool = false };
+    /// A TFQ6 pack's rotations and, with `prompt`, a full round's sums; `routed`: the experts' room in `work_sc`.
+    pub const Tfq6Need = struct { widest: tfq6.Rotations.Step = .{}, routed: bool = false, prompt: bool = false };
 
     pub fn init(device: mtl.Device, c: *const Config, rows_max: u32) !Scratch {
         return initOpts(device, c, rows_max, rows_max, rows_max, true, .{});
@@ -235,7 +235,7 @@ pub const Scratch = struct {
             .{ "sample_cfg", LR * 4 * 4 },
             .{ "sample_kcap", LR * 4 },
             .{ "part", if (need_part) kernels.partFloats(rows_max) * 4 else 16 },
-            .{ "rot", tfq6.Rotations.scratchBytes(R, tfq6_need.widest) },
+            .{ "rot", tfq6.Rotations.scratchBytes(R, tfq6_need.widest, tfq6_need.prompt) },
         };
         const opts = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
         inline for (sizes) |b| {
