@@ -5,9 +5,11 @@
 struct LingTfq6RowsArgs {
   uint k;       // the matrix's columns, a multiple of 128
   uint n;       // its rows, a multiple of 128
-  uint rows;    // dense: input rows; experts: unused
+  uint rows;    // dense: input rows; experts: rows of X and Y
   uint rate_x2; // dense: the matrix's rate in half bits
   uint proj;    // experts: 0 gate, 1 up, 2 down
+  uint experts; // experts: entries of descs
+  uint slots;   // experts: the grid's slots
 };
 
 // One 128x128 block as signed bytes: eight simdgroups decode a row of 16x16 tiles each.
@@ -193,34 +195,71 @@ inline void ling_tfq6_rows(const device uint* W, const device half* sc, float un
   }
 }
 
-// One projection of every routed expert for the rows that picked it. Grid (n / 128, slots).
+// Written for the number of cuts when a plan does not fit its buffers: every row of the products is then NaN.
+constant uint LING_TFQ6_REFUSED = 0xffffffffu;
+
+// One projection of routed experts for up to 64 of the rows that picked each. Grid (n / 128, slots).
 [[kernel, max_total_threads_per_threadgroup(256)]] void tf_ling_tfq6_prompt_experts(
     const device uint* words [[buffer(0)]], const device half* scales [[buffer(1)]],
-    const device Tfq6ExpertDesc* descs [[buffer(2)]], const device uint* slots [[buffer(3)]],
-    const device uint* nslots [[buffer(4)]], const device half* X [[buffer(5)]], const device half* X_up [[buffer(6)]],
+    const device Tfq6ExpertDesc* descs [[buffer(2)]], const device packed_uint3* cuts [[buffer(3)]],
+    const device uint* ncuts [[buffer(4)]], const device half* X [[buffer(5)]], const device half* X_up [[buffer(6)]],
     device float* Y [[buffer(7)]], constant LingTfq6RowsArgs& a [[buffer(8)]],
     uint3 gid [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup int8_t block[128 * 128];
-  const uint rb = gid.x, slot = gid.y, n_bc = a.k >> 7;
-  if (rb >= (a.n >> 7) || slot >= nslots[0]) return;
-  const Tfq6ExpertDesc d = descs[slots[3u * slot]];
+  const uint rb = gid.x, slot = gid.y, n_bc = a.k >> 7, tid = sg * 32u + lane, found = ncuts[0];
+  if (rb >= (a.n >> 7) || slot >= a.slots) return;
+  if (found > a.slots) {
+    // the groups share out all rows between them
+    if (tid < 128u) for (uint r = slot; r < a.rows; r += a.slots) Y[ulong(r) * a.n + rb * 128u + tid] = NAN;
+    return;
+  }
+  if (slot >= found) return;
+  const uint expert = cuts[slot].x, at = cuts[slot].y, nb = cuts[slot].z;
+  if (nb == 0u || at >= a.rows) return;
+  const bool known = expert < a.experts;
+  const Tfq6ExpertDesc d = descs[known ? expert : 0u];
   const uint r2 = a.proj == 0u ? d.g_r2 : (a.proj == 1u ? d.u_r2 : d.d_r2);
+  device float* y = Y + ulong(at) * a.n + rb * 128u;
+  if (!known || nb > 64u || nb > a.rows - at || r2 < 3u || r2 > 12u) {
+    if (tid < 128u) for (uint r = 0u; r < min(nb, a.rows - at); ++r) y[ulong(r) * a.n + tid] = NAN;
+    return;
+  }
   const ulong w_off = a.proj == 0u ? d.g_w_off : (a.proj == 1u ? d.u_w_off : d.d_w_off);
   const uint sc_off = a.proj == 0u ? d.g_sc_off : (a.proj == 1u ? d.u_sc_off : d.d_sc_off);
   const device uint* W = words + w_off + ulong(rb) * n_bc * (256ul * r2);
   const device half* sc = scales + sc_off + ulong(rb) * n_bc;
-  const device half* rows = (a.proj == 1u && (d.flags & 1u) == 0u) ? X_up : X;
+  const device half* x = ((a.proj == 1u && (d.flags & 1u) == 0u) ? X_up : X) + ulong(at) * a.k;
   const float unit = TFQ6_UNIT_TBL[r2] * 4.0f; // the FP16 inputs are a quarter of the rotated rows
-  const uint end = slots[3u * slot + 1u] + slots[3u * slot + 2u];
-  for (uint at = slots[3u * slot + 1u]; at < end; at += 64u) {
-    const uint nb = min(64u, end - at);
-    const device half* x = rows + ulong(at) * a.k;
-    device float* y = Y + ulong(at) * a.n + rb * 128u;
-    if (nb > 32u) ling_tfq6_rows<64>(W, sc, unit, r2, x, y, a.k, a.n, nb, sg, lane, block);
-    else if (nb > 16u) ling_tfq6_rows<32>(W, sc, unit, r2, x, y, a.k, a.n, nb, sg, lane, block);
-    else ling_tfq6_rows<16>(W, sc, unit, r2, x, y, a.k, a.n, nb, sg, lane, block);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+#define LING_TFQ6_ROWS(BM) ling_tfq6_rows<BM>(W, sc, unit, r2, x, y, a.k, a.n, nb, sg, lane, block)
+  if (nb > 48u) LING_TFQ6_ROWS(64);
+  else if (nb > 32u) LING_TFQ6_ROWS(48);
+  else if (nb > 16u) LING_TFQ6_ROWS(32);
+  else LING_TFQ6_ROWS(16);
+#undef LING_TFQ6_ROWS
+}
+
+struct LingTfq6CutArgs {
+  uint slots; // the most slots a plan has
+  uint rows;  // the rows they hold together
+  uint room;  // entries of cuts
+};
+
+// Cuts the plan's slots into slots of at most 64 rows, so a busy expert's rows run side by side. One thread.
+[[kernel, max_total_threads_per_threadgroup(1)]] void tf_ling_tfq6_prompt_cut(
+    const device packed_uint3* slots [[buffer(0)]], const device uint* nslots [[buffer(1)]],
+    device packed_uint3* cuts [[buffer(2)]], device uint* ncuts [[buffer(3)]],
+    constant LingTfq6CutArgs& a [[buffer(4)]]) {
+  uint n = 0u, row = 0u;
+  bool fits = nslots[0] <= a.slots;
+  for (uint i = 0u; fits && i < nslots[0]; ++i) {
+    const uint3 s = slots[i];
+    // slots follow each other without a gap, so the rows left bound this loop and the next
+    fits = s.y == row && s.z <= a.rows - row && (s.z + 63u) / 64u <= a.room - n;
+    if (!fits) break;
+    for (uint at = 0u; at < s.z; at += 64u) cuts[n++] = uint3(s.x, row + at, min(64u, s.z - at));
+    row += s.z;
   }
+  ncuts[0] = fits && row == a.rows ? n : LING_TFQ6_REFUSED;
 }
 #endif

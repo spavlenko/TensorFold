@@ -32,7 +32,9 @@ const DenseArgs = extern struct {
 const MoeArgs = extern struct { hidden: u32, inter: u32, topk: u32, pairs: u32, ks_gu: u32 = 1, ks_dn: u32 = 1, limit: f32, pad0: u32 = 0 };
 const PlanArgs = extern struct { pairs: u32, experts: u32 };
 /// LingTfq6RowsArgs in ling/tfq6_prompt.metal.
-const RowsArgs = extern struct { k: u32, n: u32, rows: u32 = 0, rate_x2: u32 = 0, proj: u32 = 0 };
+const RowsArgs = extern struct { k: u32, n: u32, rows: u32, rate_x2: u32 = 0, proj: u32 = 0, experts: u32 = 0, slots: u32 = 0 };
+/// LingTfq6CutArgs in ling/tfq6_prompt.metal.
+const CutArgs = extern struct { slots: u32, rows: u32, room: u32 };
 /// LingTfq6SplitArgs in ling/tfq6_prompt.metal.
 const SplitArgs = extern struct { rows: u32, ldx: u32, cols: u32, k: u32, has_su: u32 };
 const SumArgs = extern struct { hidden: u32, topk: u32, has_shared: u32 };
@@ -50,16 +52,17 @@ pub const Prompt = struct {
     const digits = 2;
     split: mtl.Pipeline,
     dense: mtl.Pipeline,
+    cut: mtl.Pipeline,
     experts: mtl.Pipeline,
 
     fn load(device: mtl.Device) ?Prompt {
         const lib = mtl.Library.fromSourceNoLog(device, sources.tfq6_prompt, mtl.CompileOptions.mlx()) catch return null;
         defer lib.deinit();
         var p: Prompt = undefined;
-        const names = .{ "tf_ling_tfq6_prompt_split", "tf_ling_tfq6_prompt_dense", "tf_ling_tfq6_prompt_experts" };
-        inline for (names, .{ "split", "dense", "experts" }, 0..) |name, field, i| {
+        const names = .{ "tf_ling_tfq6_prompt_split", "tf_ling_tfq6_prompt_dense", "tf_ling_tfq6_prompt_cut", "tf_ling_tfq6_prompt_experts" };
+        inline for (names, .{ "split", "dense", "cut", "experts" }, 0..) |name, field, i| {
             @field(p, field) = mtl.Pipeline.initOptional(device, lib, name, false) catch {
-                inline for (.{ "split", "dense", "experts" }, 0..) |made, j| if (j < i) @field(p, made).deinit();
+                inline for (.{ "split", "dense", "cut", "experts" }, 0..) |made, j| if (j < i) @field(p, made).deinit();
                 return null;
             };
         }
@@ -129,6 +132,7 @@ pub const Pipes = struct {
         if (p.prompt) |x| {
             x.split.deinit();
             x.dense.deinit();
+            x.cut.deinit();
             x.experts.deinit();
         }
         for (&p.gate_up) |*x| x.deinit();
@@ -303,6 +307,16 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(256, 1, 1));
     e.barrier();
 
+    const prompt = if (c.rows >= Prompt.routed_from) p.prompt else null;
+    // a slot of c rows gives at most 1 + c / 64 cuts, and never more than c
+    const cuts = .{ s.slots.at(n * 12), s.nslots.at(4) };
+    const most = @min(n, slots + n / Prompt.rows);
+    if (prompt) |t| {
+        e.setPipeline(t.cut);
+        bind(e, .{ s.slots, s.nslots, cuts[0], cuts[1] });
+        e.setValue(CutArgs{ .slots = slots, .rows = n, .room = most }, 4);
+        e.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(1, 1, 1));
+    }
     if (beside) |*b| b.step(p, e, c.rows, 1);
     e.setPipeline(p.prep);
     bind(e, .{ x, s.slots, s.nslots, s.pairs, desc, signs, s.x_gate, s.x_up });
@@ -311,13 +325,12 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
     e.barrier();
 
     if (beside) |*b| b.step(p, e, c.rows, 2);
-    const prompt = if (c.rows >= Prompt.routed_from) p.prompt else null;
     if (prompt) |t| {
         e.setPipeline(t.experts);
         for (0..2) |up| {
-            bind(e, .{ words, scales, desc, s.slots, s.nslots, s.x_gate, s.x_up, s.gate_up.at(up * n * c.inter * 4) });
-            e.setValue(RowsArgs{ .k = c.hidden, .n = c.inter, .proj = @intCast(up) }, 8);
-            e.dispatchGroups(mtl.Size.of(c.inter / 128, slots, 1), mtl.Size.of(256, 1, 1));
+            bind(e, .{ words, scales, desc, cuts[0], cuts[1], s.x_gate, s.x_up, s.gate_up.at(up * n * c.inter * 4) });
+            e.setValue(RowsArgs{ .k = c.hidden, .n = c.inter, .rows = n, .proj = @intCast(up), .experts = c.experts, .slots = most }, 8);
+            e.dispatchGroups(mtl.Size.of(c.inter / 128, most, 1), mtl.Size.of(256, 1, 1));
         }
     } else for (forms(c.rows)) |form| {
         e.setPipeline(p.gate_up[@backingInt(form)]);
@@ -335,9 +348,9 @@ pub fn experts(p: *const Pipes, e: mtl.ComputeEncoder, w: *const native.Experts,
 
     if (prompt) |t| {
         e.setPipeline(t.experts);
-        bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.act, s.down });
-        e.setValue(RowsArgs{ .k = c.inter, .n = c.hidden, .proj = 2 }, 8);
-        e.dispatchGroups(mtl.Size.of(c.hidden / 128, slots, 1), mtl.Size.of(256, 1, 1));
+        bind(e, .{ words, scales, desc, cuts[0], cuts[1], s.act, s.act, s.down });
+        e.setValue(RowsArgs{ .k = c.inter, .n = c.hidden, .rows = n, .proj = 2, .experts = c.experts, .slots = most }, 8);
+        e.dispatchGroups(mtl.Size.of(c.hidden / 128, most, 1), mtl.Size.of(256, 1, 1));
     } else for (forms(c.rows)) |form| {
         e.setPipeline(p.down[@backingInt(form)]);
         bind(e, .{ words, scales, desc, s.slots, s.nslots, s.act, s.down });

@@ -30,8 +30,8 @@ pub fn place(view: format.Tfp6Shard, module: []const u8, rows: u32, cols: u32, w
         why.set("Ling: {s} is {d}x{d} in the TFQ6 file, the config wants {d}x{d}", .{ module, m.origR(), m.origC(), rows, cols });
         return error.InvalidTfq6Geometry;
     }
-    if (m.isMixed() or m.hasA8() or m.rate_x2 < 3) {
-        why.set("Ling: {s}: only uniform-rate A16 TFQ6 matrices of 1.5 bits or more are read (no --mixed-rowblk, no --a8)", .{module});
+    if (m.isMixed() or m.hasA8() or m.rate_x2 < 3 or m.rate_x2 > 12) {
+        why.set("Ling: {s}: only uniform-rate A16 TFQ6 matrices of 1.5 to 6 bits are read (no --mixed-rowblk, no --a8)", .{module});
         return error.UnsupportedTfq6Form;
     }
     const h = view.header;
@@ -263,7 +263,7 @@ pub const ExpertScratch = struct {
 
     pub fn sizes(rows: usize, topk: usize, hidden: usize, inter: usize) [10]usize {
         const n = rows * topk;
-        return .{ n * 12, 4, n * 4, n * 4, n * hidden * 2, n * hidden * 2, n * inter * 8, n * inter * 2, n * hidden * 4, n * hidden * 2 };
+        return .{ n * 24, 8, n * 4, n * 4, n * hidden * 2, n * hidden * 2, n * inter * 8, n * inter * 2, n * hidden * 4, n * hidden * 2 };
     }
 
     pub fn of(rows: usize, topk: usize, hidden: usize, inter: usize) ExpertScratch {
